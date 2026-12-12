@@ -1,8 +1,9 @@
-use anchor_lang_idl::types::{Idl, IdlInstructionAccountItem, IdlInstructionAccounts};
-use heck::CamelCase;
-use quote::{format_ident, quote};
-
-use super::common::{get_all_instruction_accounts, get_canonical_program_id};
+use {
+    super::common::{get_all_instruction_accounts, get_canonical_program_id},
+    anchor_lang_idl::types::{Idl, IdlInstructionAccountItem, IdlInstructionAccounts},
+    heck::ToUpperCamelCase,
+    quote::{format_ident, quote},
+};
 
 pub fn gen_parsers_mod(idl: &Idl) -> proc_macro2::TokenStream {
     let account = gen_account(idl);
@@ -27,12 +28,12 @@ fn gen_account(idl: &Idl) -> proc_macro2::TokenStream {
         .accounts
         .iter()
         .map(|acc| format_ident!("{}", acc.name))
-        .map(|name| quote! { #name(#name) });
+        .map(|name| quote! { #name(super::accounts::#name) });
     let if_statements = idl.accounts.iter().map(|acc| {
         let name = format_ident!("{}", acc.name);
         quote! {
-            if value.starts_with(#name::DISCRIMINATOR) {
-                return #name::try_deserialize_unchecked(&mut &value[..])
+            if value.starts_with(super::accounts::#name::DISCRIMINATOR) {
+                return super::accounts::#name::try_deserialize_unchecked(&mut &value[..])
                     .map(Self::#name)
                     .map_err(Into::into)
             }
@@ -73,12 +74,12 @@ fn gen_event(idl: &Idl) -> proc_macro2::TokenStream {
         .events
         .iter()
         .map(|ev| format_ident!("{}", ev.name))
-        .map(|name| quote! { #name(#name) });
+        .map(|name| quote! { #name(super::events::#name) });
     let if_statements = idl.events.iter().map(|ev| {
         let name = format_ident!("{}", ev.name);
         quote! {
-            if value.starts_with(#name::DISCRIMINATOR) {
-                return #name::try_from_slice(&value[#name::DISCRIMINATOR.len()..])
+            if value.starts_with(super::events::#name::DISCRIMINATOR) {
+                return super::events::#name::try_from_slice(&value[super::events::#name::DISCRIMINATOR.len()..])
                     .map(Self::#name)
                     .map_err(Into::into)
             }
@@ -118,7 +119,7 @@ fn gen_instruction(idl: &Idl) -> proc_macro2::TokenStream {
     let variants = idl
         .instructions
         .iter()
-        .map(|ix| format_ident!("{}", ix.name.to_camel_case())).map(
+        .map(|ix| format_ident!("{}", ix.name.to_upper_camel_case())).map(
         |name| quote! { #name { accounts: client::accounts::#name, args: client::args::#name } },
     );
     let if_statements = {
@@ -127,7 +128,7 @@ fn gen_instruction(idl: &Idl) -> proc_macro2::TokenStream {
             ix_accs: &[IdlInstructionAccountItem],
             all_ix_accs: &[IdlInstructionAccounts],
         ) -> proc_macro2::TokenStream {
-            let name = format_ident!("{}", name.to_camel_case());
+            let name = format_ident!("{}", name.to_upper_camel_case());
             let fields = ix_accs.iter().map(|acc| match acc {
                 IdlInstructionAccountItem::Single(acc) => {
                     let name = format_ident!("{}", acc.name);
@@ -172,6 +173,7 @@ fn gen_instruction(idl: &Idl) -> proc_macro2::TokenStream {
                 }
                 IdlInstructionAccountItem::Composite(accs) => {
                     let name = format_ident!("{}", accs.name);
+                    #[allow(clippy::expect_used, reason = "accounts are guaranteed to exist by prior deduplication pass")]
                     let accounts = all_ix_accs
                         .iter()
                         .find(|a| a.accounts == accs.accounts)
@@ -188,7 +190,7 @@ fn gen_instruction(idl: &Idl) -> proc_macro2::TokenStream {
         idl.instructions
             .iter()
             .map(|ix| {
-                let name = format_ident!("{}", ix.name.to_camel_case());
+                let name = format_ident!("{}", ix.name.to_upper_camel_case());
                 let accounts = gen_accounts(&ix.name, &ix.accounts, &all_ix_accs);
                 quote! {
                     if ix.data.starts_with(client::args::#name::DISCRIMINATOR) {

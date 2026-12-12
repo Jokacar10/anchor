@@ -10,7 +10,6 @@ name = "zero_copy"
 
 [features]
 no-entrypoint = []
-no-idl = []
 cpi = ["no-entrypoint"]
 default = []
 test-sbf = []
@@ -22,4 +21,5 @@ bytemuck = {version = "1.4.0", features = ["derive", "min_const_generics"]}
 
 [dev-dependencies]
 anchor-client = { path = "../../../../client", features = ["debug", "async"] }
-solana-program-test = "2"
+solana-program-test = "3.1"
+solana-sdk = "3.0"

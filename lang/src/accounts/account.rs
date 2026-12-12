@@ -1,21 +1,24 @@
 //! Account container that checks ownership on deserialization.
 
-use crate::bpf_writer::BpfWriter;
-use crate::error::{Error, ErrorCode};
-use crate::solana_program::account_info::AccountInfo;
-use crate::solana_program::instruction::AccountMeta;
-use crate::solana_program::pubkey::Pubkey;
-use crate::solana_program::system_program;
-use crate::{
-    AccountDeserialize, AccountSerialize, Accounts, AccountsClose, AccountsExit, Key, Owner,
-    Result, ToAccountInfo, ToAccountInfos, ToAccountMetas,
+use {
+    crate::{
+        bpf_writer::BpfWriter,
+        error::{Error, ErrorCode},
+        solana_program::{
+            account_info::AccountInfo, instruction::AccountMeta, pubkey::Pubkey, system_program,
+        },
+        AccountDeserialize, AccountSerialize, Accounts, AccountsClose, AccountsExit, Key, Owner,
+        Result, ToAccountInfos, ToAccountMetas,
+    },
+    std::{
+        collections::BTreeSet,
+        fmt,
+        ops::{Deref, DerefMut},
+    },
 };
-use std::collections::BTreeSet;
-use std::fmt;
-use std::ops::{Deref, DerefMut};
 
-/// Wrapper around [`AccountInfo`](crate::solana_program::account_info::AccountInfo)
-/// that verifies program ownership and deserializes underlying data into a Rust type.
+/// Wrapper around [`AccountInfo`] that verifies program ownership
+/// and deserializes underlying data into a Rust type.
 ///
 /// # Table of Contents
 /// - [Basic Functionality](#basic-functionality)
@@ -36,6 +39,17 @@ use std::ops::{Deref, DerefMut};
 ///
 /// - `Account.info.owner == T::owner()`
 /// - `!(Account.info.owner == SystemProgram && Account.info.lamports() == 0)`
+///
+/// # Persistence
+///
+/// When the instruction returns, `mut` accounts are serialized back into the
+/// account data if the account is still owned by the program and has not
+/// been closed. If ownership moved during the instruction, for example
+/// because the account was reassigned via CPI, the account is not written:
+/// exit succeeds when the account data already matches the in-memory value
+/// and fails with `AccountOwnedByWrongProgram` otherwise. Call
+/// [`exit`](crate::AccountsExit::exit) before such a CPI to persist pending
+/// changes.
 ///
 /// # Example
 /// ```ignore
@@ -91,7 +105,7 @@ use std::ops::{Deref, DerefMut};
 /// functions `#[account]` generates. See the example below for the code you have
 /// to write.
 ///
-/// The mint wrapper type that Anchor provides out of the box for the token program ([source](https://github.com/coral-xyz/anchor/blob/master/spl/src/token.rs))
+/// The mint wrapper type that Anchor provides out of the box for the token program ([source](https://github.com/otter-sec/anchor/blob/master/spl/src/token.rs))
 /// ```ignore
 /// #[derive(Clone)]
 /// pub struct Mint(spl_token::state::Mint);
@@ -256,6 +270,11 @@ impl<'a, T: AccountSerialize + AccountDeserialize + Clone> Account<'a, T> {
     ) -> Result<()> {
         // Only persist if the owner is the current program and the account is not closed.
         if expected_owner == program_id && !crate::common::is_closed(self.info) {
+            if self.info.owner != program_id {
+                return crate::common::exit_unowned(self.info, program_id, |writer| {
+                    self.account.try_serialize(writer)
+                });
+            }
             let mut data = self.info.try_borrow_mut_data()?;
             let dst: &mut [u8] = &mut data;
             let mut writer = BpfWriter::new(dst);
@@ -371,7 +390,7 @@ impl<'info, T: AccountSerialize + AccountDeserialize + Clone> AccountsClose<'inf
     for Account<'info, T>
 {
     fn close(&self, sol_destination: AccountInfo<'info>) -> Result<()> {
-        crate::common::close(self.to_account_info(), sol_destination)
+        crate::common::close(self.as_ref(), sol_destination.as_ref())
     }
 }
 

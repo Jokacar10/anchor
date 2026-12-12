@@ -1,20 +1,23 @@
 //! Account container that checks ownership on deserialization.
 
-use crate::accounts::account::Account;
-use crate::error::ErrorCode;
-use crate::solana_program::account_info::AccountInfo;
-use crate::solana_program::instruction::AccountMeta;
-use crate::solana_program::pubkey::Pubkey;
-use crate::solana_program::system_program;
-use crate::{
-    AccountDeserialize, AccountSerialize, Accounts, AccountsClose, AccountsExit, CheckOwner, Key,
-    Owners, Result, ToAccountInfos, ToAccountMetas,
+use {
+    crate::{
+        accounts::account::Account,
+        error::ErrorCode,
+        solana_program::{
+            account_info::AccountInfo, instruction::AccountMeta, pubkey::Pubkey, system_program,
+        },
+        AccountDeserialize, AccountSerialize, Accounts, AccountsClose, AccountsExit, CheckOwner,
+        Key, Owners, Result, ToAccountInfos, ToAccountMetas,
+    },
+    std::{
+        collections::BTreeSet,
+        fmt,
+        ops::{Deref, DerefMut},
+    },
 };
-use std::collections::BTreeSet;
-use std::fmt;
-use std::ops::{Deref, DerefMut};
 
-/// Wrapper around [`AccountInfo`](crate::solana_program::account_info::AccountInfo)
+/// Wrapper around [`AccountInfo`]
 /// that verifies program ownership and deserializes underlying data into a Rust type.
 ///
 /// # Table of Contents
@@ -36,6 +39,19 @@ use std::ops::{Deref, DerefMut};
 ///
 /// - `T::owners().contains(InterfaceAccount.info.owner)`
 /// - `!(InterfaceAccount.info.owner == SystemProgram && InterfaceAccount.info.lamports() == 0)`
+///
+/// # Persistence
+///
+/// `InterfaceAccount` shares the exit path of [`Account`]. When the
+/// instruction returns, a `mut` account that was owned by the current program
+/// is serialized back into the account data if it is still owned by the
+/// program and has not been closed. If ownership moved during the
+/// instruction, for example because the account was reassigned via CPI, the
+/// account is not written: exit succeeds when the account data already
+/// matches the in-memory value and fails with `AccountOwnedByWrongProgram`
+/// otherwise. Call [`exit`](crate::AccountsExit::exit) before such a CPI to
+/// persist pending changes. Accounts owned by another program in
+/// `T::owners()` are never written on exit.
 ///
 /// # Example
 /// ```ignore
@@ -91,7 +107,7 @@ use std::ops::{Deref, DerefMut};
 /// functions `#[account]` generates. See the example below for the code you have
 /// to write.
 ///
-/// The mint wrapper type that Anchor provides out of the box for the token program ([source](https://github.com/coral-xyz/anchor/blob/master/spl/src/token.rs))
+/// The mint wrapper type that Anchor provides out of the box for the token program ([source](https://github.com/otter-sec/anchor/blob/master/spl/src/token.rs))
 /// ```ignore
 /// #[derive(Clone)]
 /// pub struct Mint(spl_token::state::Mint);

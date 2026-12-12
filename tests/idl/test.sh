@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -e
 
+export ENV_ID_ADDRESS=EnvProgram111111111111111111111111111111111
+
 # Generate temp directory
 tmp_dir=$(mktemp -d)
 
@@ -16,6 +18,18 @@ popd
 
 # Run anchor test
 anchor test --skip-lint
+
+# Verify workspace.idl copies the generated JSON files out of `target/idl`.
+for idl in target/idl/*.json; do
+    filename=$(basename "$idl")
+    diff -u "$idl" "workspace-idls/$filename"
+done
+
+# Verify workspace.types copies the generated TypeScript files out of `target/types`.
+for types in target/types/*.ts; do
+    filename=$(basename "$types")
+    diff -u "$types" "workspace-types/$filename"
+done
 
 # Generate IDLs
 ./generate.sh $tmp_dir
@@ -41,5 +55,6 @@ compare() {
 compare "idl"
 compare "generics"
 compare "relations"
+compare "env_id"
 
 exit $ret

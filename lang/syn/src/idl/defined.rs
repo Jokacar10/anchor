@@ -1,9 +1,10 @@
-use proc_macro2::TokenStream;
-use quote::quote;
-use syn::{spanned::Spanned, Result};
-
-use super::common::{get_idl_module_path, get_no_docs};
-use crate::parser::docs;
+use {
+    super::common::{get_idl_module_path, get_no_docs},
+    crate::parser::docs,
+    proc_macro2::TokenStream,
+    quote::quote,
+    syn::{spanned::Spanned, Result},
+};
 
 /// Generate `IdlBuild` impl for a struct.
 pub fn impl_idl_build_struct(item: &syn::ItemStruct) -> TokenStream {
@@ -58,7 +59,7 @@ fn impl_idl_build(
             }
 
             fn insert_types(
-                types: &mut std::collections::BTreeMap<String, #idl::IdlTypeDef>
+                types: &mut ::std::collections::BTreeMap<String, #idl::IdlTypeDef>
             ) {
                 #insert_defined
             }
@@ -80,13 +81,8 @@ pub fn gen_idl_type_def_struct(
         let (fields, defined) = match &strct.fields {
             syn::Fields::Unit => (quote! { None }, vec![]),
             syn::Fields::Named(fields) => {
-                let (fields, defined) = fields
-                    .named
-                    .iter()
-                    .map(|f| gen_idl_field(f, generic_params, no_docs))
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .unzip::<_, _, Vec<_>, Vec<_>>();
+                let (fields, defined) =
+                    gen_named_fields(fields.named.iter(), generic_params, no_docs)?;
 
                 (
                     quote! { Some(#idl::IdlDefinedFields::Named(vec![#(#fields),*])) },
@@ -94,13 +90,7 @@ pub fn gen_idl_type_def_struct(
                 )
             }
             syn::Fields::Unnamed(fields) => {
-                let (types, defined) = fields
-                    .unnamed
-                    .iter()
-                    .map(|f| gen_idl_type(&f.ty, generic_params))
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .unzip::<_, Vec<_>, Vec<_>, Vec<_>>();
+                let (types, defined) = gen_tuple_fields(fields.unnamed.iter(), generic_params)?;
 
                 (
                     quote! { Some(#idl::IdlDefinedFields::Tuple(vec![#(#types),*])) },
@@ -122,6 +112,13 @@ pub fn gen_idl_type_def_struct(
 }
 
 fn gen_idl_type_def_enum(enm: &syn::ItemEnum) -> Result<(TokenStream, Vec<syn::TypePath>)> {
+    if get_borsh_use_discriminant(&enm.attrs)? {
+        return Err(syn::Error::new_spanned(
+            &enm.ident,
+            "IDL building does not support custom discriminators",
+        ));
+    }
+
     gen_idl_type_def(&enm.attrs, &enm.generics, |generic_params| {
         let no_docs = get_no_docs();
         let idl = get_idl_module_path();
@@ -134,14 +131,8 @@ fn gen_idl_type_def_enum(enm: &syn::ItemEnum) -> Result<(TokenStream, Vec<syn::T
                 let (fields, defined) = match &variant.fields {
                     syn::Fields::Unit => (quote! { None }, vec![]),
                     syn::Fields::Named(fields) => {
-                        let (fields, defined) = fields
-                            .named
-                            .iter()
-                            .map(|f| gen_idl_field(f, generic_params, no_docs))
-                            .collect::<Result<Vec<_>>>()?
-                            .into_iter()
-                            .unzip::<_, Vec<_>, Vec<_>, Vec<_>>();
-                        let defined = defined.into_iter().flatten().collect::<Vec<_>>();
+                        let (fields, defined) =
+                            gen_named_fields(fields.named.iter(), generic_params, no_docs)?;
 
                         (
                             quote! { Some(#idl::IdlDefinedFields::Named(vec![#(#fields),*])) },
@@ -149,14 +140,8 @@ fn gen_idl_type_def_enum(enm: &syn::ItemEnum) -> Result<(TokenStream, Vec<syn::T
                         )
                     }
                     syn::Fields::Unnamed(fields) => {
-                        let (types, defined) = fields
-                            .unnamed
-                            .iter()
-                            .map(|f| gen_idl_type(&f.ty, generic_params))
-                            .collect::<Result<Vec<_>>>()?
-                            .into_iter()
-                            .unzip::<_, Vec<_>, Vec<_>, Vec<_>>();
-                        let defined = defined.into_iter().flatten().collect::<Vec<_>>();
+                        let (types, defined) =
+                            gen_tuple_fields(fields.unnamed.iter(), generic_params)?;
 
                         (
                             quote! { Some(#idl::IdlDefinedFields::Tuple(vec![#(#types),*])) },
@@ -173,7 +158,7 @@ fn gen_idl_type_def_enum(enm: &syn::ItemEnum) -> Result<(TokenStream, Vec<syn::T
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .unzip::<_, _, Vec<_>, Vec<_>>();
-        let defined = defined.into_iter().flatten().collect::<Vec<_>>();
+        let defined = defined.into_iter().flatten().flatten().collect::<Vec<_>>();
 
         Ok((
             quote! {
@@ -184,6 +169,83 @@ fn gen_idl_type_def_enum(enm: &syn::ItemEnum) -> Result<(TokenStream, Vec<syn::T
             defined,
         ))
     })
+}
+
+fn gen_named_fields<'a>(
+    fields: impl Iterator<Item = &'a syn::Field>,
+    generic_params: &[syn::Ident],
+    no_docs: bool,
+) -> Result<(Vec<TokenStream>, Vec<Vec<syn::TypePath>>)> {
+    let mut idl_fields = Vec::new();
+    let mut defined = Vec::new();
+
+    for field in fields {
+        if is_borsh_skipped(&field.attrs)? {
+            continue;
+        }
+
+        let (field, field_defined) = gen_idl_field(field, generic_params, no_docs)?;
+        idl_fields.push(field);
+        defined.push(field_defined);
+    }
+
+    Ok((idl_fields, defined))
+}
+
+fn gen_tuple_fields<'a>(
+    fields: impl Iterator<Item = &'a syn::Field>,
+    generic_params: &[syn::Ident],
+) -> Result<(Vec<TokenStream>, Vec<Vec<syn::TypePath>>)> {
+    let mut idl_fields = Vec::new();
+    let mut defined = Vec::new();
+
+    for field in fields {
+        if is_borsh_skipped(&field.attrs)? {
+            continue;
+        }
+
+        let (field_ty, field_defined) = gen_idl_type(&field.ty, generic_params)?;
+        idl_fields.push(field_ty);
+        defined.push(field_defined);
+    }
+
+    Ok((idl_fields, defined))
+}
+
+fn get_borsh_use_discriminant(attrs: &[syn::Attribute]) -> Result<bool> {
+    let mut use_discriminant = None;
+
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("borsh")) {
+        attr.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("use_discriminant") {
+                return Ok(());
+            }
+
+            let value = meta.value()?;
+            let value: syn::LitBool = value.parse()?;
+            use_discriminant = Some(value.value);
+
+            Ok(())
+        })?;
+    }
+
+    Ok(use_discriminant.unwrap_or(false))
+}
+
+fn is_borsh_skipped(attrs: &[syn::Attribute]) -> Result<bool> {
+    let mut skipped = false;
+
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("borsh")) {
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("skip") {
+                skipped = true;
+            }
+
+            Ok(())
+        })?;
+    }
+
+    Ok(skipped)
 }
 
 fn gen_idl_type_def<F>(
@@ -202,19 +264,32 @@ where
         _ => quote! { vec![] },
     };
 
-    let serialization = get_attr_str("derive", attrs)
-        .and_then(|derive| {
-            if derive.contains("bytemuck") {
-                if derive.to_lowercase().contains("unsafe") {
-                    Some(quote! { #idl::IdlSerialization::BytemuckUnsafe })
-                } else {
-                    Some(quote! { #idl::IdlSerialization::Bytemuck })
-                }
-            } else {
-                None
+    // Track both safe and unsafe bytemuck derives from the same derive list.
+    let mut saw_bytemuck_pod = false;
+    let mut saw_bytemuck_unsafe = false;
+    for attr in attrs {
+        if !attr.path().is_ident("derive") {
+            continue;
+        }
+
+        attr.parse_nested_meta(|meta| {
+            if is_bytemuck_derive(&meta.path, "Unsafe") {
+                saw_bytemuck_unsafe = true;
+            } else if is_bytemuck_derive(&meta.path, "Pod") {
+                saw_bytemuck_pod = true;
             }
-        })
-        .unwrap_or_else(|| quote! { #idl::IdlSerialization::default() });
+
+            Ok(())
+        })?;
+    }
+
+    let serialization = if saw_bytemuck_unsafe {
+        quote! { #idl::IdlSerialization::BytemuckUnsafe }
+    } else if saw_bytemuck_pod {
+        quote! { #idl::IdlSerialization::Bytemuck }
+    } else {
+        quote! { #idl::IdlSerialization::default() }
+    };
 
     let repr = get_attr_str("repr", attrs)
         .map(|repr| {
@@ -262,30 +337,40 @@ where
     let generics = generics
         .params
         .iter()
-        .filter_map(|p| match p {
-            syn::GenericParam::Type(ty) => {
-                let name = ty.ident.to_string();
-                Some(quote! {
-                    #idl::IdlTypeDefGeneric::Type {
-                        name: #name.into(),
-                    }
-                })
+        .map(|p| -> Result<Option<TokenStream>> {
+            match p {
+                syn::GenericParam::Type(ty) => {
+                    let name = ty.ident.to_string();
+                    Ok(Some(quote! {
+                        #idl::IdlTypeDefGeneric::Type {
+                            name: #name.into(),
+                        }
+                    }))
+                }
+                syn::GenericParam::Const(c) => {
+                    let name = c.ident.to_string();
+                    let ty = match &c.ty {
+                        syn::Type::Path(path) => get_first_segment(path)?.ident.to_string(),
+                        _ => {
+                            return Err(syn::Error::new_spanned(
+                                &c.ty,
+                                "Const generic type must be a path",
+                            ))
+                        }
+                    };
+                    Ok(Some(quote! {
+                        #idl::IdlTypeDefGeneric::Const {
+                            name: #name.into(),
+                            ty: #ty.into(),
+                        }
+                    }))
+                }
+                _ => Ok(None),
             }
-            syn::GenericParam::Const(c) => {
-                let name = c.ident.to_string();
-                let ty = match &c.ty {
-                    syn::Type::Path(path) => get_first_segment(path).ident.to_string(),
-                    _ => unreachable!("Const generic type can only be path"),
-                };
-                Some(quote! {
-                    #idl::IdlTypeDefGeneric::Const {
-                        name: #name.into(),
-                        ty: #ty.into(),
-                    }
-                })
-            }
-            _ => None,
         })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
         .collect::<Vec<_>>();
 
     Ok((
@@ -303,24 +388,54 @@ where
     ))
 }
 
+fn is_bytemuck_derive(path: &syn::Path, expected_leaf: &str) -> bool {
+    let mut segments = path.segments.iter();
+
+    matches!(
+        (segments.next(), segments.next(), segments.next()),
+        (Some(first), Some(second), None)
+            if first.ident == "bytemuck" && second.ident == expected_leaf
+    )
+}
+
+fn trim_attr_start(value: &str) -> &str {
+    value
+        .strip_prefix('(')
+        .or_else(|| value.strip_prefix('['))
+        .or_else(|| value.strip_prefix('{'))
+        .unwrap_or(value)
+}
+
+fn trim_attr_end(value: &str) -> &str {
+    value
+        .strip_suffix(')')
+        .or_else(|| value.strip_suffix(']'))
+        .or_else(|| value.strip_suffix('}'))
+        .unwrap_or(value)
+}
+
 fn get_attr_str(name: impl AsRef<str>, attrs: &[syn::Attribute]) -> Option<String> {
     attrs
         .iter()
         .filter(|attr| {
-            attr.path
+            attr.path()
                 .segments
                 .first()
                 .filter(|seg| seg.ident == name)
                 .is_some()
         })
-        .map(|attr| attr.tokens.to_string())
-        .reduce(|acc, cur| {
-            format!(
-                "{} , {}",
-                acc.get(..acc.len() - 1).unwrap(),
-                cur.get(1..).unwrap()
-            )
+        .filter_map(|attr| match &attr.meta {
+            syn::Meta::List(list) => {
+                let (open, close) = match list.delimiter {
+                    syn::MacroDelimiter::Paren(_) => ("(", ")"),
+                    syn::MacroDelimiter::Bracket(_) => ("[", "]"),
+                    syn::MacroDelimiter::Brace(_) => ("{", "}"),
+                };
+                Some(format!("{open}{}{close}", list.tokens))
+            }
+            _ => None,
         })
+        .reduce(|acc, cur| format!("{} , {}", trim_attr_end(&acc), trim_attr_start(&cur)))
 }
 
 fn gen_idl_field(
@@ -330,7 +445,11 @@ fn gen_idl_field(
 ) -> Result<(TokenStream, Vec<syn::TypePath>)> {
     let idl = get_idl_module_path();
 
-    let name = field.ident.as_ref().unwrap().to_string();
+    let name = field
+        .ident
+        .as_ref()
+        .map(|ident| ident.to_string())
+        .ok_or_else(|| syn::Error::new_spanned(field, "Expected a named field"))?;
     let docs = match docs::parse(&field.attrs) {
         Some(docs) if !no_docs => quote! { vec![#(#docs.into()),*] },
         _ => quote! { vec![] },
@@ -358,22 +477,58 @@ pub fn gen_idl_type(
     fn the_only_segment_is(path: &syn::TypePath, cmp: &str) -> bool {
         if path.path.segments.len() != 1 {
             return false;
-        };
-        return get_first_segment(path).ident == cmp;
+        }
+
+        get_first_segment(path)
+            .map(|segment| segment.ident == cmp)
+            .unwrap_or_default()
     }
 
-    fn get_angle_bracketed_type_args(seg: &syn::PathSegment) -> Vec<&syn::Type> {
+    fn path_is(path: &syn::TypePath, segments: &[&str]) -> bool {
+        path.path.segments.len() == segments.len()
+            && path
+                .path
+                .segments
+                .iter()
+                .zip(segments.iter())
+                .all(|(segment, expected)| segment.ident == *expected)
+    }
+
+    fn path_is_builtin(path: &syn::TypePath, simple: &str, qualified: &[&[&str]]) -> bool {
+        the_only_segment_is(path, simple)
+            || qualified.iter().any(|segments| path_is(path, segments))
+    }
+
+    fn get_angle_bracketed_type_args(seg: &syn::PathSegment) -> Result<Vec<&syn::Type>> {
         match &seg.arguments {
-            syn::PathArguments::AngleBracketed(ab) => ab
+            syn::PathArguments::AngleBracketed(ab) => Ok(ab
                 .args
                 .iter()
                 .filter_map(|arg| match arg {
                     syn::GenericArgument::Type(ty) => Some(ty),
                     _ => None,
                 })
-                .collect(),
-            _ => panic!("No angle bracket for {seg:#?}"),
+                .collect()),
+            _ => Err(syn::Error::new_spanned(
+                seg,
+                format!(
+                    "Expected angle-bracketed type arguments for `{}`",
+                    seg.ident
+                ),
+            )),
         }
+    }
+
+    fn get_first_type_arg(seg: &syn::PathSegment) -> Result<&syn::Type> {
+        get_angle_bracketed_type_args(seg)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                syn::Error::new_spanned(
+                    seg,
+                    format!("Expected a type argument for `{}`", seg.ident),
+                )
+            })
     }
 
     match ty {
@@ -417,30 +572,39 @@ pub fn gen_idl_type(
             Ok((quote! { #idl::IdlType::I128 }, vec![]))
         }
         syn::Type::Path(path)
-            if the_only_segment_is(path, "String") || the_only_segment_is(path, "str") =>
+            if path_is_builtin(path, "String", &[&["std", "string", "String"]])
+                || the_only_segment_is(path, "str") =>
         {
             Ok((quote! { #idl::IdlType::String }, vec![]))
         }
-        syn::Type::Path(path) if the_only_segment_is(path, "Pubkey") => {
+        syn::Type::Path(path)
+            if path_is_builtin(path, "Pubkey", &[&["anchor_lang", "prelude", "Pubkey"]]) =>
+        {
             Ok((quote! { #idl::IdlType::Pubkey }, vec![]))
         }
-        syn::Type::Path(path) if the_only_segment_is(path, "Option") => {
-            let segment = get_first_segment(path);
-            let arg = get_angle_bracketed_type_args(segment)
-                .into_iter()
-                .next()
-                .unwrap();
+        syn::Type::Path(path)
+            if path_is_builtin(
+                path,
+                "Option",
+                &[&["core", "option", "Option"], &["std", "option", "Option"]],
+            ) =>
+        {
+            let segment = get_last_segment(path)?;
+            let arg = get_first_type_arg(segment)?;
             let (inner, defined) = gen_idl_type(arg, generic_params)?;
             Ok((quote! { #idl::IdlType::Option(Box::new(#inner)) }, defined))
         }
-        syn::Type::Path(path) if the_only_segment_is(path, "Vec") => {
-            let segment = get_first_segment(path);
-            let arg = get_angle_bracketed_type_args(segment)
-                .into_iter()
-                .next()
-                .unwrap();
+        syn::Type::Path(path)
+            if path_is_builtin(
+                path,
+                "Vec",
+                &[&["std", "vec", "Vec"], &["alloc", "vec", "Vec"]],
+            ) =>
+        {
+            let segment = get_last_segment(path)?;
+            let arg = get_first_type_arg(segment)?;
             match arg {
-                syn::Type::Path(path) if the_only_segment_is(path, "u8") => {
+                syn::Type::Path(path) if path_is_builtin(path, "u8", &[]) => {
                     return Ok((quote! {#idl::IdlType::Bytes}, vec![]));
                 }
                 _ => (),
@@ -448,12 +612,15 @@ pub fn gen_idl_type(
             let (inner, defined) = gen_idl_type(arg, generic_params)?;
             Ok((quote! { #idl::IdlType::Vec(Box::new(#inner)) }, defined))
         }
-        syn::Type::Path(path) if the_only_segment_is(path, "Box") => {
-            let segment = get_first_segment(path);
-            let arg = get_angle_bracketed_type_args(segment)
-                .into_iter()
-                .next()
-                .unwrap();
+        syn::Type::Path(path)
+            if path_is_builtin(
+                path,
+                "Box",
+                &[&["std", "boxed", "Box"], &["alloc", "boxed", "Box"]],
+            ) =>
+        {
+            let segment = get_last_segment(path)?;
+            let arg = get_first_type_arg(segment)?;
             gen_idl_type(arg, generic_params)
         }
         syn::Type::Array(arr) => {
@@ -466,7 +633,16 @@ pub fn gen_idl_type(
             let len = if is_generic {
                 match len {
                     syn::Expr::Path(len) => {
-                        let len = len.path.get_ident().unwrap().to_string();
+                        let len = len
+                            .path
+                            .get_ident()
+                            .map(|ident| ident.to_string())
+                            .ok_or_else(|| {
+                                syn::Error::new_spanned(
+                                    &len.path,
+                                    "Array length generic must be an identifier",
+                                )
+                            })?;
                         quote! { #idl::IdlArrayLen::Generic(#len.into()) }
                     }
                     _ => unreachable!("Array length can only be a generic parameter"),
@@ -485,24 +661,84 @@ pub fn gen_idl_type(
         syn::Type::Path(path) => {
             let is_generic_param = generic_params.iter().any(|param| path.path.is_ident(param));
             if is_generic_param {
-                let generic = get_first_segment(path).ident.to_string();
+                let generic = get_first_segment(path)?.ident.to_string();
                 return Ok((quote! { #idl::IdlType::Generic(#generic.into()) }, vec![]));
             }
 
             // Handle type aliases and external types
             {
-                use super::{common::find_path, external::get_external_type};
-                use crate::parser::context::CrateContext;
-                use quote::ToTokens;
+                use {
+                    super::{common::find_path, external::get_external_type},
+                    crate::parser::context::CrateContext,
+                    quote::ToTokens,
+                    std::{
+                        collections::{HashMap, HashSet},
+                        sync::OnceLock,
+                    },
+                };
+
+                struct CachedCrateData {
+                    /// Names of all structs and enums defined in the crate
+                    defined_names: HashSet<String>,
+                    /// Type aliases stored as (name, source_text) for re-parsing
+                    type_aliases: HashMap<String, String>,
+                }
+
+                static CRATE_DATA_CACHE: OnceLock<std::result::Result<CachedCrateData, String>> =
+                    OnceLock::new();
 
                 // If no path was found, just return an empty path and let the find_path function handle it
                 let source_path = proc_macro2::Span::call_site()
                     .local_file()
                     .unwrap_or_default();
 
-                if let Ok(Ok(ctx)) = find_path("lib.rs", &source_path).map(CrateContext::parse) {
-                    let name = path.path.segments.last().unwrap().ident.to_string();
-                    let alias = ctx.type_aliases().find(|ty| ty.ident == name);
+                'cache: {
+                    let Ok(lib_path) = find_path("lib.rs", &source_path) else {
+                        break 'cache;
+                    };
+                    let Some(segment) = path.path.segments.last() else {
+                        break 'cache;
+                    };
+                    let name = segment.ident.to_string();
+
+                    let cache = CRATE_DATA_CACHE.get_or_init(|| {
+                        CrateContext::parse(&lib_path)
+                            .map_err(|e| e.to_string())
+                            .map(|ctx| {
+                                let defined_names: HashSet<String> = ctx
+                                    .structs()
+                                    .map(|s| s.ident.to_string())
+                                    .chain(ctx.enums().map(|e| e.ident.to_string()))
+                                    .collect();
+                                let mut type_aliases: HashMap<String, String> = HashMap::new();
+                                for ty in ctx.type_aliases() {
+                                    type_aliases
+                                        .entry(ty.ident.to_string())
+                                        .or_insert_with(|| ty.to_token_stream().to_string());
+                                }
+                                CachedCrateData {
+                                    defined_names,
+                                    type_aliases,
+                                }
+                            })
+                    });
+
+                    let cache = match cache {
+                        Ok(data) => data,
+                        Err(e) => {
+                            return Err(syn::Error::new(
+                                path.span(),
+                                format!("Failed to parse crate: {e}"),
+                            ));
+                        }
+                    };
+
+                    let alias_src = cache.type_aliases.get(&name).cloned();
+                    let is_external = !cache.defined_names.contains(&name);
+
+                    let alias: Option<syn::ItemType> =
+                        alias_src.and_then(|src| syn::parse_str(&src).ok());
+
                     if let Some(alias) = alias {
                         if let Some(segment) = path.path.segments.last() {
                             if let syn::PathArguments::AngleBracketed(args) = &segment.arguments {
@@ -510,40 +746,52 @@ pub fn gen_idl_type(
                                     .args
                                     .iter()
                                     .map(|arg| match arg {
-                                        syn::GenericArgument::Type(ty) => match ty {
-                                            syn::Type::Path(inner_ty) => {
-                                                inner_ty.path.to_token_stream().to_string()
-                                            }
-                                            _ => {
-                                                unimplemented!("Inner type not implemented: {ty:?}")
-                                            }
-                                        },
-                                        syn::GenericArgument::Const(c) => {
-                                            c.to_token_stream().to_string()
+                                        syn::GenericArgument::Type(ty) => {
+                                            Ok(ty.to_token_stream().to_string())
                                         }
-                                        _ => unimplemented!("Arg not implemented: {arg:?}"),
+                                        syn::GenericArgument::Const(c) => {
+                                            Ok(c.to_token_stream().to_string())
+                                        }
+                                        syn::GenericArgument::Lifetime(lifetime) => {
+                                            Ok(lifetime.to_token_stream().to_string())
+                                        }
+                                        _ => Err(syn::Error::new_spanned(
+                                            arg,
+                                            "Unsupported generic argument in type alias",
+                                        )),
                                     })
-                                    .collect::<Vec<_>>();
+                                    .collect::<Result<Vec<_>>>()?;
 
-                                let outer = match &*alias.ty {
-                                    syn::Type::Path(outer_ty) => outer_ty.path.to_token_stream(),
-                                    syn::Type::Array(outer_ty) => outer_ty.to_token_stream(),
-                                    _ => unimplemented!("Type not implemented: {:?}", alias.ty),
-                                }
-                                .to_string();
+                                let outer = alias.ty.to_token_stream().to_string();
 
-                                let resolved_alias = alias
+                                let alias_param_names = alias
                                     .generics
                                     .params
                                     .iter()
                                     .map(|param| match param {
-                                        syn::GenericParam::Const(param) => param.ident.to_string(),
-                                        syn::GenericParam::Type(param) => param.ident.to_string(),
-                                        _ => panic!("Lifetime parameters are not allowed"),
+                                        syn::GenericParam::Const(param) => {
+                                            Ok(param.ident.to_string())
+                                        }
+                                        syn::GenericParam::Type(param) => {
+                                            Ok(param.ident.to_string())
+                                        }
+                                        syn::GenericParam::Lifetime(param) => {
+                                            Ok(param.lifetime.to_token_stream().to_string())
+                                        }
                                     })
-                                    .enumerate()
-                                    .fold(outer, |acc, (i, cur)| {
-                                        let inner = &inners[i];
+                                    .collect::<Result<Vec<_>>>()?;
+                                if alias_param_names.len() != inners.len() {
+                                    return Err(syn::Error::new_spanned(
+                                        segment,
+                                        "Type alias argument count does not match generic \
+                                         parameter count",
+                                    ));
+                                }
+
+                                let resolved_alias = alias_param_names
+                                    .into_iter()
+                                    .zip(inners.iter())
+                                    .fold(outer, |acc, (cur, inner)| {
                                         // The spacing of the `outer` variable can differ between
                                         // versions, e.g. `[T; N]` and `[T ; N]`
                                         acc.replace(&format!(" {cur} "), &format!(" {inner} "))
@@ -559,16 +807,10 @@ pub fn gen_idl_type(
                         };
 
                         // Non-generic type alias e.g. `type UnixTimestamp = i64`
-                        return gen_idl_type(&*alias.ty, generic_params);
+                        return gen_idl_type(&alias.ty, generic_params);
                     }
 
                     // Handle external types
-                    let is_external = ctx
-                        .structs()
-                        .map(|s| s.ident.to_string())
-                        .chain(ctx.enums().map(|e| e.ident.to_string()))
-                        .find(|defined| defined == &name)
-                        .is_none();
                     if is_external {
                         if let Ok(Some(ty)) = get_external_type(&name, source_path) {
                             return gen_idl_type(&ty, generic_params);
@@ -595,7 +837,7 @@ pub fn gen_idl_type(
                             //
                             // As a workaround, we're manually checking to see if it *looks* like a
                             // constant identifier to fix the issue mentioned in
-                            // https://github.com/coral-xyz/anchor/issues/3520
+                            // https://github.com/otter-sec/anchor/issues/3520
                             syn::GenericArgument::Type(syn::Type::Path(p))
                                 if p.path
                                     .segments
@@ -643,6 +885,79 @@ pub fn gen_idl_type(
     }
 }
 
-fn get_first_segment(type_path: &syn::TypePath) -> &syn::PathSegment {
-    type_path.path.segments.first().unwrap()
+fn get_first_segment(type_path: &syn::TypePath) -> Result<&syn::PathSegment> {
+    type_path
+        .path
+        .segments
+        .first()
+        .ok_or_else(|| syn::Error::new_spanned(type_path, "Expected a non-empty type path"))
+}
+
+fn get_last_segment(type_path: &syn::TypePath) -> Result<&syn::PathSegment> {
+    type_path
+        .path
+        .segments
+        .last()
+        .ok_or_else(|| syn::Error::new_spanned(type_path, "Expected a non-empty type path"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gen_named_fields_skips_borsh_skipped_fields() {
+        let item: syn::ItemStruct = syn::parse_quote! {
+            struct SkipField {
+                head: u8,
+                #[borsh(skip)]
+                skipped: u64,
+                tail: u16,
+            }
+        };
+
+        let (fields, defined) = gen_named_fields(item.fields.iter(), &[], false).unwrap();
+        let rendered = fields
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        assert_eq!(fields.len(), 2);
+        assert_eq!(defined.len(), 2);
+        assert!(rendered.contains("head"));
+        assert!(rendered.contains("tail"));
+        assert!(!rendered.contains("skipped"));
+    }
+
+    #[test]
+    fn test_gen_idl_type_def_enum_rejects_explicit_borsh_discriminants() {
+        let item: syn::ItemEnum = syn::parse_quote! {
+            #[borsh(use_discriminant = true)]
+            #[repr(u8)]
+            enum Animal {
+                Cat = 0,
+                Dog = 1,
+                Mouse = 5,
+            }
+        };
+
+        let err = gen_idl_type_def_enum(&item).unwrap_err();
+        assert!(err.to_string().contains("custom discriminators"));
+    }
+
+    #[test]
+    fn test_gen_idl_type_def_enum_allows_default_borsh_discriminants() {
+        let item: syn::ItemEnum = syn::parse_quote! {
+            #[borsh(use_discriminant = false)]
+            #[repr(u8)]
+            enum Animal {
+                Cat = 0,
+                Dog = 1,
+                Mouse = 5,
+            }
+        };
+
+        assert!(gen_idl_type_def_enum(&item).is_ok());
+    }
 }

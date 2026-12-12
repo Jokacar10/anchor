@@ -1,14 +1,16 @@
-use crate::Program;
-use heck::CamelCase;
-use quote::quote;
+use {crate::Program, heck::ToUpperCamelCase, quote::quote};
 
 pub fn generate(program: &Program) -> proc_macro2::TokenStream {
     // Dispatch all global instructions.
     let global_ixs = program.ixs.iter().map(|ix| {
         let ix_method_name = &ix.raw_method.sig.ident;
+        #[allow(
+            clippy::expect_used,
+            reason = "camelCase of a valid Rust identifier is always a valid TokenStream"
+        )]
         let ix_name_camel: proc_macro2::TokenStream = ix_method_name
             .to_string()
-            .to_camel_case()
+            .to_upper_camel_case()
             .parse()
             .expect("Failed to parse ix method name in camel as `TokenStream`");
         let discriminator = quote! { instruction::#ix_name_camel::DISCRIMINATOR };
@@ -60,6 +62,11 @@ pub fn generate(program: &Program) -> proc_macro2::TokenStream {
             }
         });
 
+    let legacy_idl_dispatch = match &program.program_args {
+        Some(args) if args.legacy_idl => generate_legacy_idl_dispatch(),
+        _ => proc_macro2::TokenStream::new(),
+    };
+
     quote! {
         /// Performs method dispatch.
         ///
@@ -72,14 +79,13 @@ pub fn generate(program: &Program) -> proc_macro2::TokenStream {
         /// If no match is found, the fallback function is executed if it exists, or an error is
         /// returned if it doesn't exist.
         fn dispatch<'info>(
-            program_id: &Pubkey,
+            program_id: &'info Pubkey,
             accounts: &'info [AccountInfo<'info>],
-            data: &[u8],
+            data: &'info [u8],
         ) -> anchor_lang::Result<()> {
             #(#global_ixs)*
 
-            // Legacy IDL instructions have been removed in favor of Program Metadata
-            // No IDL instructions are injected into programs anymore
+            #legacy_idl_dispatch
 
             // Dispatch Event CPI instruction
             if data.starts_with(anchor_lang::event::EVENT_IX_TAG_LE) {
@@ -87,6 +93,22 @@ pub fn generate(program: &Program) -> proc_macro2::TokenStream {
             }
 
             #fallback_fn
+        }
+    }
+}
+
+fn generate_legacy_idl_dispatch() -> proc_macro2::TokenStream {
+    quote! {
+
+        ::anchor_lang::idl::deprecated_legacy_idl_usage();
+
+        // dispatch legacy IDL instructions when requested by `#[program(legacy_idl)]`
+        if data.starts_with(anchor_lang::idl::IDL_IX_TAG_LE) {
+            return __private::__idl::__idl_dispatch(
+                program_id,
+                accounts,
+                &data[anchor_lang::idl::IDL_IX_TAG_LE.len()..],
+            );
         }
     }
 }

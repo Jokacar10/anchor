@@ -1,7 +1,14 @@
-use crate::codegen::program::common::{generate_ix_variant, generate_ix_variant_name};
-use crate::Program;
-use heck::SnakeCase;
-use quote::{quote, ToTokens};
+use {
+    crate::{
+        codegen::{
+            private_ident,
+            program::common::{generate_ix_variant, generate_ix_variant_name},
+        },
+        Program,
+    },
+    heck::ToSnakeCase,
+    quote::{quote, ToTokens},
+};
 
 pub fn generate(program: &Program) -> proc_macro2::TokenStream {
     // Generate cpi methods for global methods.
@@ -9,7 +16,8 @@ pub fn generate(program: &Program) -> proc_macro2::TokenStream {
         .ixs
         .iter()
         .map(|ix| {
-            let accounts_ident: proc_macro2::TokenStream = format!("crate::cpi::accounts::{}", &ix.anchor_ident.to_string()).parse().unwrap();
+            #[allow(clippy::unwrap_used, reason = "computed from valid Rust identifier as module path")]
+            let accounts_ident: proc_macro2::TokenStream = format!("crate::cpi::accounts::{}", ix.anchor_ident).parse().unwrap();
             let cpi_method = {
                 let name = &ix.raw_method.sig.ident;
                 let name_str = name.to_string();
@@ -31,18 +39,25 @@ pub fn generate(program: &Program) -> proc_macro2::TokenStream {
                 };
                 let ret_type = &ix.returns.ty.to_token_stream();
                 let ix_cfgs = &ix.cfgs;
+                let ctx = private_ident("ctx");
                 let (method_ret, maybe_return) = match ret_type.to_string().as_str() {
                     "()" => (quote! {anchor_lang::Result<()> }, quote! { Ok(()) }),
                     _ => (
                         quote! { anchor_lang::Result<crate::cpi::Return::<#ret_type>> },
-                        quote! { Ok(crate::cpi::Return::<#ret_type> { phantom: crate::cpi::PhantomData }) }
+                        quote! {
+                            Ok(crate::cpi::Return::<#ret_type> {
+                                phantom: crate::cpi::PhantomData,
+                                program_id: #ctx.program_id,
+                                return_data: anchor_lang::__private::CpiReturnData::snapshot(),
+                            })
+                        }
                     )
                 };
 
                 quote! {
                     #(#ix_cfgs)*
                     pub fn #method_name<'a, 'b, 'c, 'info>(
-                        ctx: anchor_lang::context::CpiContext<'a, 'b, 'c, 'info, #accounts_ident<'info>>,
+                        #ctx: anchor_lang::context::CpiContext<'a, 'b, 'c, 'info, #accounts_ident<'info>>,
                         #(#args),*
                     ) -> #method_ret {
                         let ix = {
@@ -51,18 +66,18 @@ pub fn generate(program: &Program) -> proc_macro2::TokenStream {
                             data.extend_from_slice(#discriminator);
                             AnchorSerialize::serialize(&ix, &mut data)
                                 .map_err(|_| anchor_lang::error::ErrorCode::InstructionDidNotSerialize)?;
-                            let accounts = ctx.to_account_metas(None);
+                            let accounts = #ctx.to_account_metas(None);
                             anchor_lang::solana_program::instruction::Instruction {
-                                program_id: ctx.program_id,
+                                program_id: #ctx.program_id,
                                 accounts,
                                 data,
                             }
                         };
-                        let mut acc_infos = ctx.to_account_infos();
+                        let mut acc_infos = #ctx.to_account_infos();
                         anchor_lang::solana_program::program::invoke_signed(
                             &ix,
                             &acc_infos,
-                            ctx.signer_seeds,
+                            #ctx.signer_seeds,
                         ).map_or_else(
                             |e| Err(Into::into(e)),
                             // Maybe handle Solana return data.
@@ -82,15 +97,25 @@ pub fn generate(program: &Program) -> proc_macro2::TokenStream {
         #[cfg(feature = "cpi")]
         pub mod cpi {
             use super::*;
-            use std::marker::PhantomData;
+            use ::std::marker::PhantomData;
 
 
+            #[derive(Debug, Clone)]
             pub struct Return<T> {
-                phantom: std::marker::PhantomData<T>
+                phantom: ::std::marker::PhantomData<T>,
+                program_id: anchor_lang::solana_program::pubkey::Pubkey,
+                return_data: Option<anchor_lang::__private::CpiReturnData>,
             }
 
             impl<T: AnchorDeserialize> Return<T> {
                 pub fn get(&self) -> T {
+                    self.return_data.as_ref().unwrap().get(self.program_id)
+                }
+
+                /// Read return data without validating the program_id.
+                /// Use this only when you intentionally need to read return data
+                /// from a different program than the one that was CPI'd into.
+                pub fn get_unchecked(&self) -> T {
                     let (_key, data) = anchor_lang::solana_program::program::get_return_data().unwrap();
                     T::try_from_slice(&data).unwrap()
                 }
@@ -122,6 +147,10 @@ pub fn generate_accounts(program: &Program) -> proc_macro2::TokenStream {
     let account_structs: Vec<proc_macro2::TokenStream> = accounts
         .iter()
         .map(|(macro_name, cfgs)| {
+            #[allow(
+                clippy::unwrap_used,
+                reason = "computed from valid Rust identifier via snake_case"
+            )]
             let macro_name: proc_macro2::TokenStream = macro_name.parse().unwrap();
             quote! {
                 #(#cfgs)*

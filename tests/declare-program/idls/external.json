@@ -99,6 +99,88 @@
       ]
     },
     {
+      "name": "test_compilation_empty_composite",
+      "discriminator": [
+        91,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "accounts": [
+        {
+          "name": "empty_inner",
+          "accounts": []
+        },
+        {
+          "name": "signer",
+          "signer": true
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "test_compilation_generic_types",
+      "discriminator": [
+        2,
+        200,
+        154,
+        199,
+        119,
+        208,
+        171,
+        225
+      ],
+      "accounts": [
+        {
+          "name": "account_with_generic_field"
+        }
+      ],
+      "args": [
+        {
+          "name": "generic_struct",
+          "type": {
+            "defined": {
+              "name": "GenericStruct",
+              "generics": [
+                {
+                  "kind": "type",
+                  "type": "u32"
+                },
+                {
+                  "kind": "const",
+                  "value": "8"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "test_compilation_initialize_with_token_2022",
+      "discriminator": [
+        230,
+        250,
+        159,
+        229,
+        79,
+        47,
+        74,
+        64
+      ],
+      "accounts": [
+        {
+          "name": "signer",
+          "signer": true
+        }
+      ],
+      "args": []
+    },
+    {
       "name": "test_compilation_no_accounts",
       "discriminator": [
         194,
@@ -111,6 +193,45 @@
         201
       ],
       "accounts": [],
+      "args": []
+    },
+    {
+      "name": "test_compilation_only_empty_composite",
+      "discriminator": [
+        92,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "accounts": [
+        {
+          "name": "empty_only",
+          "accounts": []
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "test_compilation_packed_account",
+      "discriminator": [
+        56,
+        168,
+        153,
+        46,
+        46,
+        240,
+        131,
+        158
+      ],
+      "accounts": [
+        {
+          "name": "packed_account"
+        }
+      ],
       "args": []
     },
     {
@@ -359,6 +480,19 @@
   ],
   "accounts": [
     {
+      "name": "AccountWithGenericField",
+      "discriminator": [
+        3,
+        245,
+        8,
+        220,
+        119,
+        168,
+        105,
+        172
+      ]
+    },
+    {
       "name": "MyAccount",
       "discriminator": [
         246,
@@ -369,6 +503,19 @@
         45,
         50,
         42
+      ]
+    },
+    {
+      "name": "PackedAccount",
+      "discriminator": [
+        87,
+        129,
+        238,
+        130,
+        11,
+        67,
+        95,
+        44
       ]
     }
   ],
@@ -390,14 +537,77 @@
   "errors": [
     {
       "code": 6000,
-      "name": "MyNormalError"
+      "name": "Default"
     },
     {
       "code": 6500,
-      "name": "MyErrorWithSpecialOffset"
+      "name": "WithOffset"
+    },
+    {
+      "code": 6501,
+      "name": "WithMsg",
+      "msg": "Custom msg"
     }
   ],
   "types": [
+    {
+      "name": "AccountWithGenericField",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "field",
+            "type": {
+              "defined": {
+                "name": "GenericStruct",
+                "generics": [
+                  {
+                    "kind": "type",
+                    "type": "u32"
+                  },
+                  {
+                    "kind": "const",
+                    "value": "8"
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "GenericStruct",
+      "generics": [
+        {
+          "kind": "type",
+          "name": "T"
+        },
+        {
+          "kind": "const",
+          "name": "N",
+          "type": "usize"
+        }
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "field",
+            "type": {
+              "array": [
+                {
+                  "generic": "T"
+                },
+                {
+                  "generic": "N"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
     {
       "name": "MyAccount",
       "type": {
@@ -418,6 +628,37 @@
           {
             "name": "value",
             "type": "u32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "PackedAccount",
+      "serialization": "bytemuckunsafe",
+      "repr": {
+        "kind": "rust",
+        "packed": true
+      },
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "a",
+            "type": {
+              "array": [
+                "u8",
+                8
+              ]
+            }
+          },
+          {
+            "name": "b",
+            "type": {
+              "array": [
+                "u16",
+                8
+              ]
+            }
           }
         ]
       }

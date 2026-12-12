@@ -1,8 +1,14 @@
-use anyhow::{anyhow, Result};
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use syn::parse::{Error as ParseError, Result as ParseResult};
-use syn::{Ident, ImplItem, ImplItemConst, Type, TypePath};
+use {
+    proc_macro2::Span,
+    std::{
+        collections::BTreeMap,
+        path::{Path, PathBuf},
+    },
+    syn::{
+        parse::{Error as ParseError, Result},
+        Ident, ImplItem, ImplItemConst, Type, TypePath,
+    },
+};
 
 /// Crate parse context
 ///
@@ -19,23 +25,23 @@ impl CrateContext {
     }
 
     pub fn consts(&self) -> impl Iterator<Item = &syn::ItemConst> {
-        self.modules.iter().flat_map(|(_, ctx)| ctx.consts())
+        self.modules.values().flat_map(|ctx| ctx.consts())
     }
 
     pub fn impl_consts(&self) -> impl Iterator<Item = (&Ident, &syn::ImplItemConst)> {
-        self.modules.iter().flat_map(|(_, ctx)| ctx.impl_consts())
+        self.modules.values().flat_map(|ctx| ctx.impl_consts())
     }
 
     pub fn structs(&self) -> impl Iterator<Item = &syn::ItemStruct> {
-        self.modules.iter().flat_map(|(_, ctx)| ctx.structs())
+        self.modules.values().flat_map(|ctx| ctx.structs())
     }
 
     pub fn enums(&self) -> impl Iterator<Item = &syn::ItemEnum> {
-        self.modules.iter().flat_map(|(_, ctx)| ctx.enums())
+        self.modules.values().flat_map(|ctx| ctx.enums())
     }
 
     pub fn type_aliases(&self) -> impl Iterator<Item = &syn::ItemType> {
-        self.modules.iter().flat_map(|(_, ctx)| ctx.type_aliases())
+        self.modules.values().flat_map(|ctx| ctx.type_aliases())
     }
 
     pub fn modules(&self) -> impl Iterator<Item = ModuleContext<'_>> {
@@ -43,41 +49,67 @@ impl CrateContext {
     }
 
     pub fn root_module(&self) -> ModuleContext<'_> {
-        ModuleContext {
-            detail: self.modules.get("crate").unwrap(),
-        }
+        #[allow(
+            clippy::unwrap_used,
+            reason = "\"crate\" module is always inserted during parsing"
+        )]
+        let detail = self.modules.get("crate").unwrap();
+        ModuleContext { detail }
     }
 
     // Perform Anchor safety checks on the parsed create
     pub fn safety_checks(&self) -> Result<()> {
         // Check all structs for unsafe field types, i.e. AccountInfo and UncheckedAccount.
         for ctx in self.modules.values() {
-            for unsafe_field in ctx.unsafe_struct_fields() {
+            for (item_struct, unsafe_field) in ctx.unsafe_struct_fields() {
                 // Check if unsafe field type has been documented with a /// SAFETY: doc string.
                 let is_documented = unsafe_field.attrs.iter().any(|attr| {
-                    attr.tokens.clone().into_iter().any(|token| match token {
-                        // Check for doc comments containing CHECK
-                        proc_macro2::TokenTree::Literal(s) => s.to_string().contains("CHECK"),
-                        _ => false,
-                    })
+                    if let syn::Meta::NameValue(syn::MetaNameValue {
+                        value:
+                            syn::Expr::Lit(syn::ExprLit {
+                                lit: syn::Lit::Str(s),
+                                ..
+                            }),
+                        ..
+                    }) = &attr.meta
+                    {
+                        s.value().contains("CHECK")
+                    } else {
+                        false
+                    }
                 });
                 if !is_documented {
+                    #[allow(
+                        clippy::unwrap_used,
+                        reason = "unsafe fields always have idents (named fields only)"
+                    )]
                     let ident = unsafe_field.ident.as_ref().unwrap();
                     let span = ident.span();
+                    let (line, column) = ctx
+                        .field_location(item_struct, ident)
+                        .unwrap_or_else(|| (span.start().line, span.start().column));
                     // Error if undocumented.
-                    return Err(anyhow!(
-                        r#"
+                    #[allow(
+                        clippy::unwrap_used,
+                        reason = "file paths are always valid during compilation"
+                    )]
+                    let canonical = ctx.file.canonicalize().unwrap();
+                    return Err(syn::Error::new(
+                        span,
+                        format!(
+                            r#"
         {}:{}:{}
         Struct field "{}" is unsafe, but is not documented.
         Please add a `/// CHECK:` doc comment explaining why no checks through types are necessary.
         Alternatively, for reasons like quick prototyping, you may disable the safety checks
         by using the `skip-lint` option.
-        See https://www.anchor-lang.com/docs/basics/program-structure#account-validation for more information.
+        See https://www.anchor-lang.com/docs/references/account-types#uncheckedaccountinfo for more information.
                     "#,
-                        ctx.file.canonicalize().unwrap().display(),
-                        span.start().line,
-                        span.start().column,
-                        ident
+                            canonical.display(),
+                            line,
+                            column,
+                            ident,
+                        ),
                     ));
                 };
             }
@@ -117,7 +149,8 @@ impl ParsedModule {
     fn parse_recursive(root: &Path) -> Result<BTreeMap<String, ParsedModule>> {
         let mut modules = BTreeMap::new();
 
-        let root_content = std::fs::read_to_string(root)?;
+        let root_content =
+            std::fs::read_to_string(root).map_err(|e| syn::Error::new(Span::call_site(), e))?;
         let root_file = syn::parse_file(&root_content)?;
         let root_mod = Self::new(
             String::new(),
@@ -140,11 +173,7 @@ impl ParsedModule {
         Ok(modules)
     }
 
-    fn from_item_mod(
-        parent_file: &Path,
-        parent_path: &str,
-        item: syn::ItemMod,
-    ) -> ParseResult<Self> {
+    fn from_item_mod(parent_file: &Path, parent_path: &str, item: syn::ItemMod) -> Result<Self> {
         Ok(match item.content {
             Some((_, items)) => {
                 // The module content is within the parent file being parsed
@@ -158,7 +187,15 @@ impl ParsedModule {
             None => {
                 // The module is referencing some other file, so we need to load that
                 // to parse the items it has.
+                #[allow(
+                    clippy::unwrap_used,
+                    reason = "file paths always have parent directories during compilation"
+                )]
                 let parent_dir = parent_file.parent().unwrap();
+                #[allow(
+                    clippy::unwrap_used,
+                    reason = "file stems are always valid UTF-8 Rust identifiers"
+                )]
                 let parent_filename = parent_file.file_stem().unwrap().to_str().unwrap();
                 let parent_mod_dir = parent_dir.join(parent_filename);
 
@@ -221,33 +258,73 @@ impl ParsedModule {
         })
     }
 
-    fn unsafe_struct_fields(&self) -> impl Iterator<Item = &syn::Field> {
+    /// Returns each unsafe account field together with the `Accounts` struct that contains it.
+    fn unsafe_struct_fields(&self) -> impl Iterator<Item = (&syn::ItemStruct, &syn::Field)> {
         let accounts_filter = |item_struct: &&syn::ItemStruct| {
             item_struct.attrs.iter().any(|attr| {
-                match attr.parse_meta() {
-                    Ok(syn::Meta::List(syn::MetaList{path, nested, ..})) => {
-                        path.is_ident("derive") && nested.iter().any(|nested| {
-                            matches!(nested, syn::NestedMeta::Meta(syn::Meta::Path(path)) if path.is_ident("Accounts"))
+                attr.path().is_ident("derive")
+                    && attr
+                        .parse_args_with(
+                            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                        )
+                        .ok()
+                        .is_some_and(|args| {
+                            args.iter()
+                                .any(|m| matches!(m, syn::Meta::Path(p) if p.is_ident("Accounts")))
                         })
-                    }
-                    _ => false
-                }
             })
         };
 
         self.structs()
             .filter(accounts_filter)
-            .flat_map(|s| &s.fields)
-            .filter(|f| match &f.ty {
-                syn::Type::Path(syn::TypePath {
-                    path: syn::Path { segments, .. },
-                    ..
-                }) => {
-                    segments.len() == 1 && segments[0].ident == "UncheckedAccount"
-                        || segments[0].ident == "AccountInfo"
-                }
-                _ => false,
+            .flat_map(|item_struct| {
+                item_struct.fields.iter().filter_map(move |field| {
+                    match &field.ty {
+                        syn::Type::Path(syn::TypePath {
+                            path: syn::Path { segments, .. },
+                            ..
+                        }) => {
+                            segments.len() == 1 && segments[0].ident == "UncheckedAccount"
+                                || segments[0].ident == "AccountInfo"
+                        }
+                        _ => false,
+                    }
+                    .then_some((item_struct, field))
+                })
             })
+    }
+
+    /// Returns the source line and column of a field within an `Accounts` struct, when found.
+    fn field_location(
+        &self,
+        item_struct: &syn::ItemStruct,
+        ident: &Ident,
+    ) -> Option<(usize, usize)> {
+        let source = std::fs::read_to_string(&self.file).ok()?;
+        let struct_start = source.find(&format!("struct {}", item_struct.ident))?;
+        let field_name = ident.to_string();
+        let field_start = source[struct_start..]
+            .match_indices(&field_name)
+            .map(|(index, _)| struct_start + index)
+            .find(|index| {
+                source[..*index]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|character| character != '_' && !character.is_alphanumeric())
+                    && source[*index + field_name.len()..]
+                        .trim_start()
+                        .starts_with(':')
+            })?;
+        let line = source[..field_start]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count()
+            + 1;
+        let column = source[..field_start]
+            .rsplit_once('\n')
+            .map_or(field_start, |(_, line)| line.len());
+
+        Some((line, column))
     }
 
     fn enums(&self) -> impl Iterator<Item = &syn::ItemEnum> {

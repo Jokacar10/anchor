@@ -1,20 +1,20 @@
 [package]
 name = "anchor-lang"
-version = "0.32.1"
-authors = ["Anchor Maintainers <accounts@200ms.io>"]
-repository = "https://github.com/coral-xyz/anchor"
+version.workspace = true
+publish = true
+repository.workspace = true
 edition = "2021"
+rust-version = "1.89"
 license = "Apache-2.0"
 description = "Solana Sealevel eDSL"
+homepage = "https://anchor-lang.com"
 
 [package.metadata.docs.rs]
-all-features = true
-rustdoc-args = ["--cfg", "docsrs"]
+workspace = true
 
 [features]
 allow-missing-optionals = ["anchor-derive-accounts/allow-missing-optionals"]
 anchor-debug = [
-    "anchor-attribute-access-control/anchor-debug",
     "anchor-attribute-account/anchor-debug",
     "anchor-attribute-constant/anchor-debug",
     "anchor-attribute-error/anchor-debug",
@@ -44,18 +44,19 @@ lazy-account = [
 ]
 
 [dependencies]
-anchor-attribute-access-control = { path = "./attribute/access-control", version = "0.32.1" }
-anchor-attribute-account = { path = "./attribute/account", version = "0.32.1" }
-anchor-attribute-constant = { path = "./attribute/constant", version = "0.32.1" }
-anchor-attribute-error = { path = "./attribute/error", version = "0.32.1" }
-anchor-attribute-event = { path = "./attribute/event", version = "0.32.1" }
-anchor-attribute-program = { path = "./attribute/program", version = "0.32.1" }
-anchor-derive-accounts = { path = "./derive/accounts", version = "0.32.1" }
-anchor-derive-serde = { path = "./derive/serde", version = "0.32.1" }
-anchor-derive-space = { path = "./derive/space", version = "0.32.1" }
+anchor-attribute-access-control = { workspace = true }
+anchor-attribute-account = { workspace = true }
+anchor-attribute-constant = { workspace = true }
+anchor-attribute-error = { workspace = true }
+anchor-attribute-event = { workspace = true }
+anchor-attribute-program = { workspace = true }
+anchor-derive-accounts = { workspace = true }
+anchor-derive-serde = { workspace = true }
+anchor-derive-space = { workspace = true }
+anchor-lang-error = { workspace = true }
 
 # `anchor-lang-idl` should only be included with `idl-build` feature
-anchor-lang-idl = { path = "../idl", version = "0.1.2", optional = true }
+anchor-lang-idl = { workspace = true, optional = true }
 
 base64 = "0.21"
 bincode = "1"

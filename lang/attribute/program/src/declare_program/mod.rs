@@ -1,18 +1,18 @@
 mod common;
 mod mods;
 
-use std::{env, fs, path::PathBuf};
-
-use anchor_lang_idl::{convert::convert_idl, types::Idl};
-use anyhow::anyhow;
-use quote::{quote, ToTokens};
-use syn::parse::{Parse, ParseStream};
-
-use common::gen_docs;
-use mods::{
-    accounts::gen_accounts_mod, client::gen_client_mod, constants::gen_constants_mod,
-    cpi::gen_cpi_mod, errors::gen_errors_mod, events::gen_events_mod, internal::gen_internal_mod,
-    parsers::gen_parsers_mod, program::gen_program_mod, types::gen_types_mod,
+use {
+    anchor_lang_idl::{convert::convert_idl, types::Idl},
+    anyhow::anyhow,
+    common::gen_docs,
+    mods::{
+        accounts::gen_accounts_mod, client::gen_client_mod, constants::gen_constants_mod,
+        cpi::gen_cpi_mod, error::gen_error_mod, events::gen_events_mod, internal::gen_internal_mod,
+        parsers::gen_parsers_mod, program::gen_program_mod, types::gen_types_mod,
+    },
+    quote::{quote, ToTokens},
+    std::{env, fs, path::PathBuf},
+    syn::parse::{Parse, ParseStream},
 };
 
 pub struct DeclareProgram {
@@ -61,7 +61,7 @@ fn gen_program(idl: &Idl, name: &syn::Ident) -> proc_macro2::TokenStream {
     let accounts_mod = gen_accounts_mod(idl);
     let events_mod = gen_events_mod(idl);
     let types_mod = gen_types_mod(idl);
-    let errors_mod = gen_errors_mod(idl);
+    let error_mod = gen_error_mod(idl);
 
     // Clients
     let cpi_mod = gen_cpi_mod(idl);
@@ -80,9 +80,14 @@ fn gen_program(idl: &Idl, name: &syn::Ident) -> proc_macro2::TokenStream {
             use super::anchor_lang;
 
             use anchor_lang::prelude::*;
-            use accounts::*;
-            use events::*;
-            use types::*;
+
+            /// IDL-generated re-exports.
+            /// These are placed in a separate module to avoid name collisions with the prelude glob import
+            mod __defined {
+                pub use super::accounts::*;
+                pub use super::events::*;
+                pub use super::types::*;
+            }
 
             #id
             #program_mod
@@ -91,7 +96,7 @@ fn gen_program(idl: &Idl, name: &syn::Ident) -> proc_macro2::TokenStream {
             #accounts_mod
             #events_mod
             #types_mod
-            #errors_mod
+            #error_mod
 
             #cpi_mod
             #client_mod
@@ -120,14 +125,16 @@ fn gen_id(idl: &Idl) -> proc_macro2::TokenStream {
 
     quote! {
         #[doc = #doc]
-        pub static ID: Pubkey = __ID;
+        pub static ID: anchor_lang::prelude::Pubkey = __ID;
 
         /// Const version of `ID`
-        pub const ID_CONST: Pubkey = __ID_CONST;
+        pub const ID_CONST: anchor_lang::prelude::Pubkey = __ID_CONST;
 
         /// The name is intentionally prefixed with `__` in order to reduce to possibility of name
         /// clashes with the crate's `ID`.
-        static __ID: Pubkey = Pubkey::from_str_const(#address);
-        const __ID_CONST : Pubkey = Pubkey::from_str_const(#address);
+        static __ID: anchor_lang::prelude::Pubkey =
+            anchor_lang::prelude::Pubkey::from_str_const(#address);
+        const __ID_CONST: anchor_lang::prelude::Pubkey =
+            anchor_lang::prelude::Pubkey::from_str_const(#address);
     }
 }

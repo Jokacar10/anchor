@@ -56,7 +56,7 @@ describe("errors", () => {
   anchor.setProvider(provider);
   provider.opts.maxRetries = 3;
 
-  const program = anchor.workspace.Errors as Program<Errors>;
+  const program = anchor.workspace.errors as Program<Errors>;
 
   it("Emits a Hello error", async () => {
     await withLogTest(async () => {
@@ -171,8 +171,7 @@ describe("errors", () => {
     }
   });
 
-  // Skip until LiteSVM issue is resolved: https://github.com/LiteSVM/litesvm/issues/235
-  it.skip("Emits a mut error", async () => {
+  it("Emits a mut error", async () => {
     await withLogTest(async () => {
       try {
         const tx = await program.rpc.mutError({

@@ -1,36 +1,42 @@
-use crate::{get_keypair, is_hidden, keys_sync, DEFAULT_RPC_PORT};
-use anchor_client::Cluster;
-use anchor_lang_idl::types::Idl;
-use anyhow::{anyhow, bail, Context, Error, Result};
-use clap::{Parser, ValueEnum};
-use dirs::home_dir;
-use heck::ToSnakeCase;
-use reqwest::Url;
-use serde::de::{self, MapAccess, Visitor};
-use serde::ser::SerializeMap;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use solana_cli_config::{Config as SolanaConfig, CONFIG_FILE};
-use solana_clock::Slot;
-use solana_commitment_config::CommitmentLevel;
-use solana_keypair::Keypair;
-use solana_pubkey::Pubkey;
-use solana_signer::Signer;
-use std::collections::{BTreeMap, HashMap};
-use std::convert::TryFrom;
-use std::fs::{self, File};
-use std::io::prelude::*;
-use std::marker::PhantomData;
-use std::ops::Deref;
-use std::path::Path;
-use std::path::PathBuf;
-use std::process::Command;
-use std::str::FromStr;
-use std::{fmt, io};
-use walkdir::WalkDir;
+use {
+    crate::{get_keypair, is_hidden, keys_sync, target_dir, AbsolutePath, DEFAULT_RPC_PORT},
+    anchor_client::Cluster,
+    anchor_lang_idl::types::Idl,
+    anyhow::{anyhow, bail, Context, Error, Result},
+    clap::{Parser, ValueEnum},
+    dirs::home_dir,
+    heck::ToSnakeCase,
+    reqwest::Url,
+    serde::{
+        de::{self, MapAccess, Visitor},
+        ser::SerializeMap,
+        Deserialize, Deserializer, Serialize, Serializer,
+    },
+    solana_cli_config::{Config as SolanaConfig, CONFIG_FILE},
+    solana_clock::Slot,
+    solana_commitment_config::CommitmentLevel,
+    solana_keypair::Keypair,
+    solana_pubkey::Pubkey,
+    solana_signer::Signer,
+    std::{
+        collections::{BTreeMap, BTreeSet, HashMap},
+        convert::TryFrom,
+        fmt,
+        fs::{self, File},
+        io::{self, prelude::*},
+        marker::PhantomData,
+        ops::Deref,
+        path::{Path, PathBuf},
+        process::Command,
+        str::FromStr,
+        sync::{LazyLock, Mutex},
+    },
+    walkdir::WalkDir,
+};
 
 pub const SURFPOOL_HOST: &str = "127.0.0.1";
 /// Wrapper around CommitmentLevel to support case-insensitive parsing
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, AbsolutePath)]
 pub struct CaseInsensitiveCommitmentLevel(pub CommitmentLevel);
 
 impl FromStr for CaseInsensitiveCommitmentLevel {
@@ -59,7 +65,7 @@ pub trait Merge: Sized {
     fn merge(&mut self, _other: Self) {}
 }
 
-#[derive(Default, Debug, Parser)]
+#[derive(Default, Debug, Parser, AbsolutePath)]
 pub struct ConfigOverride {
     /// Cluster override.
     #[clap(global = true, long = "provider.cluster")]
@@ -180,7 +186,7 @@ impl Deref for Manifest {
 }
 
 impl WithPath<Config> {
-    pub fn get_rust_program_list(&self) -> Result<Vec<PathBuf>> {
+    pub fn get_program_list(&self) -> Result<Vec<PathBuf>> {
         // Canonicalize the workspace filepaths to compare with relative paths.
         let (members, exclude) = self.canonicalize_workspace()?;
 
@@ -215,11 +221,11 @@ impl WithPath<Config> {
 
     pub fn read_all_programs(&self) -> Result<Vec<Program>> {
         let mut r = vec![];
-        for path in self.get_rust_program_list()? {
+        for path in self.get_program_list()? {
             let cargo = Manifest::from_path(path.join("Cargo.toml"))?;
             let lib_name = cargo.lib_name()?;
 
-            let idl_filepath = Path::new("target")
+            let idl_filepath = target_dir()?
                 .join("idl")
                 .join(&lib_name)
                 .with_extension("json");
@@ -244,12 +250,31 @@ impl WithPath<Config> {
         let programs = self.read_all_programs()?;
         let programs = match name {
             Some(name) => vec![programs
-                .into_iter()
+                .iter()
                 .find(|program| {
-                    name == program.lib_name
-                        || name == program.path.file_name().unwrap().to_str().unwrap()
+                    program.lib_name == name
+                        || program
+                            .path
+                            .file_name()
+                            .and_then(|f| f.to_str())
+                            .map(|f| f == name)
+                            .unwrap_or(false)
                 })
-                .ok_or_else(|| anyhow!("Program {name} not found"))?],
+                .cloned()
+                .ok_or_else(|| {
+                    let mut available_programs: Vec<String> =
+                        programs.iter().map(|p| p.lib_name.clone()).collect();
+                    available_programs.sort();
+
+                    if available_programs.is_empty() {
+                        anyhow!("Program '{name}' not found. No programs available in workspace.")
+                    } else {
+                        anyhow!(
+                            "Program '{name}' not found.\n\nAvailable programs:\n  {}",
+                            available_programs.join("\n  ")
+                        )
+                    }
+                })?],
             None => programs,
         };
 
@@ -303,6 +328,16 @@ impl WithPath<Config> {
     }
 }
 
+impl WalletPath {
+    fn resolve_relative_to(self, base: &Path) -> Self {
+        if self.0.is_relative() {
+            Self(base.join(self.0))
+        } else {
+            self
+        }
+    }
+}
+
 impl<T> std::ops::Deref for WithPath<T> {
     type Target = T;
     fn deref(&self) -> &Self::Target {
@@ -320,12 +355,12 @@ impl<T> std::ops::DerefMut for WithPath<T> {
 pub struct Config {
     pub toolchain: ToolchainConfig,
     pub features: FeaturesConfig,
-    pub registry: RegistryConfig,
     pub provider: ProviderConfig,
     pub programs: ProgramsConfig,
     pub scripts: ScriptsConfig,
     pub hooks: HooksConfig,
     pub workspace: WorkspaceConfig,
+    pub clients: ClientsConfig,
     // Separate entry next to test_config because
     // "anchor localnet" only has access to the Anchor.toml,
     // not the Test.toml files
@@ -333,9 +368,13 @@ pub struct Config {
     pub test_validator: Option<TestValidator>,
     pub test_config: Option<TestConfig>,
     pub surfpool_config: Option<SurfpoolConfig>,
+    /// If `Some(true)`, `anchor test` won't auto-start a validator for this
+    /// workspace. Emitted by `anchor init` for in-process test templates
+    /// (litesvm / mollusk) where the test harness never opens an RPC.
+    pub skip_local_validator: Option<bool>,
 }
 
-#[derive(ValueEnum, Parser, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(ValueEnum, Parser, Clone, Copy, PartialEq, Eq, Debug, AbsolutePath)]
 pub enum ValidatorType {
     /// Use Surfpool validator (default)
     Surfpool,
@@ -350,13 +389,16 @@ pub struct ToolchainConfig {
 }
 
 /// Package manager to use for the project.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Parser, ValueEnum, Serialize, Deserialize)]
+///
+/// No `Default` impl; this enum represents an explicit user choice. Call sites
+/// that need a concrete package manager should go through `resolve_package_manager`
+/// so fallback behavior and missing-binary diagnostics stay centralized.
+#[derive(Clone, Debug, Eq, PartialEq, Parser, ValueEnum, Serialize, Deserialize, AbsolutePath)]
 #[serde(rename_all = "lowercase")]
 pub enum PackageManager {
     /// Use npm as the package manager.
     NPM,
     /// Use yarn as the package manager.
-    #[default]
     Yarn,
     /// Use pnpm as the package manager.
     PNPM,
@@ -400,19 +442,6 @@ impl Default for FeaturesConfig {
         Self {
             resolution: Self::get_default_resolution(),
             skip_lint: false,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RegistryConfig {
-    pub url: String,
-}
-
-impl Default for RegistryConfig {
-    fn default() -> Self {
-        Self {
-            url: "https://api.apr.dev".to_string(),
         }
     }
 }
@@ -470,6 +499,128 @@ pub enum HookType {
     PostDeploy,
 }
 
+/// `[clients]` section of `Anchor.toml`.
+///
+/// Declares which Codama-generated client SDKs the workspace ships, where
+/// they live on disk, and whether they should be regenerated automatically.
+///
+/// TOML shape:
+///
+/// ```toml
+/// [clients]
+/// auto = true
+/// rust = true
+/// js = { enable = true }
+/// go = { enable = true, path = "go-client" }
+/// js-umi = false
+/// ```
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct ClientsConfig {
+    /// Regenerate clients automatically on `anchor build`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js: Option<ClientLanguageConfig>,
+    #[serde(
+        default,
+        rename = "js-umi",
+        alias = "js_umi",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub js_umi: Option<ClientLanguageConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust: Option<ClientLanguageConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go: Option<ClientLanguageConfig>,
+}
+
+/// Per-language client entry. Accepts either a bare `bool` (`rust = true`)
+/// or a table with explicit `enable` and optional `path` keys.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ClientLanguageConfig {
+    /// `lang = true` / `lang = false`.
+    Enabled(bool),
+    /// `lang = { enable = bool, path = "..." }`.
+    Detailed {
+        #[serde(default = "ClientLanguageConfig::default_enable")]
+        enable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+}
+
+impl ClientLanguageConfig {
+    fn default_enable() -> bool {
+        true
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            Self::Enabled(enabled) => *enabled,
+            Self::Detailed { enable, .. } => *enable,
+        }
+    }
+
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::Enabled(_) => None,
+            Self::Detailed { path, .. } => path.as_deref(),
+        }
+    }
+}
+
+/// Stable identifiers used both as TOML keys and as Codama script names.
+pub const CLIENT_LANGUAGES: &[&str] = &["js", "js-umi", "rust", "go"];
+
+impl ClientsConfig {
+    /// Look up a language entry by its [`CLIENT_LANGUAGES`] id.
+    pub fn get(&self, language: &str) -> Option<&ClientLanguageConfig> {
+        match language {
+            "js" => self.js.as_ref(),
+            "js-umi" => self.js_umi.as_ref(),
+            "rust" => self.rust.as_ref(),
+            "go" => self.go.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Languages the user has explicitly enabled, paired with the resolved
+    /// output directory (`<workspace>/clients/<lang>` if no `path` was set on
+    /// the entry). Relative custom paths are resolved from the workspace root,
+    /// not the process cwd.
+    pub fn enabled(&self, workspace_dir: &Path) -> Vec<(&'static str, PathBuf)> {
+        let base = workspace_dir.join("clients");
+        CLIENT_LANGUAGES
+            .iter()
+            .filter_map(|&lang| {
+                let entry = self.get(lang)?;
+                if !entry.is_enabled() {
+                    return None;
+                }
+                let path = entry
+                    .path()
+                    .map(|path| resolve_client_path(workspace_dir, path))
+                    .unwrap_or_else(|| base.join(lang));
+                Some((lang, path))
+            })
+            .collect()
+    }
+}
+
+fn resolve_client_path(workspace_dir: &Path, path: &str) -> PathBuf {
+    let path = PathBuf::from(path);
+    if path.is_absolute() {
+        path
+    } else {
+        workspace_dir.join(path)
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct WorkspaceConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -477,29 +628,15 @@ pub struct WorkspaceConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub idls: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub types: String,
 }
 
-#[derive(ValueEnum, Parser, Clone, PartialEq, Eq, Debug)]
+#[derive(ValueEnum, Parser, Clone, PartialEq, Eq, Debug, AbsolutePath)]
 pub enum BootstrapMode {
     None,
     Debian,
-}
-
-#[derive(ValueEnum, Parser, Clone, PartialEq, Eq, Debug)]
-pub enum ProgramArch {
-    Bpf,
-    Sbf,
-}
-
-impl ProgramArch {
-    /// Subcommand and any arguments to be passed to cargo
-    pub fn build_subcommand(&self) -> &[&'static str] {
-        match self {
-            Self::Bpf => &["build-bpf"],
-            Self::Sbf => &["build-sbf", "--tools-version", "v1.52"],
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -526,7 +663,7 @@ impl Config {
             .anchor_version
             .as_deref()
             .unwrap_or(crate::DOCKER_BUILDER_VERSION);
-        format!("solanafoundation/anchor:v{version}")
+        format!("quay.io/ottersec/anchor:v{version}")
     }
 
     pub fn discover(cfg_override: &ConfigOverride) -> Result<Option<WithPath<Config>>> {
@@ -559,15 +696,17 @@ impl Config {
                     .path();
                 if let Some(filename) = p.file_name() {
                     if filename.to_str() == Some("Anchor.toml") {
+                        let config_dir = p.parent().unwrap();
                         // Make sure the program id is correct (only on the initial build)
                         let mut cfg = Config::from_path(&p)?;
-                        let deploy_dir = p.parent().unwrap().join("target").join("deploy");
+                        let deploy_dir = target_dir()?.join("deploy");
                         if !deploy_dir.exists() && !cfg.programs.contains_key(&Cluster::Localnet) {
                             println!("Updating program ids...");
                             fs::create_dir_all(deploy_dir)?;
                             keys_sync(&ConfigOverride::default(), None)?;
                             cfg = Config::from_path(&p)?;
                         }
+                        cfg.provider.wallet = cfg.provider.wallet.resolve_relative_to(config_dir);
 
                         return Ok(Some(WithPath::new(cfg, p)));
                     }
@@ -580,14 +719,46 @@ impl Config {
         Ok(None)
     }
 
-    fn from_path(p: impl AsRef<Path>) -> Result<Self> {
-        fs::read_to_string(&p)
-            .with_context(|| format!("Error reading the file with path: {}", p.as_ref().display()))?
-            .parse::<Self>()
+    fn from_path(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let cfg = fs::read_to_string(path)
+            .with_context(|| format!("Error reading configuration file: {path:?}"))?;
+
+        let mut unused = BTreeSet::new();
+        let de = toml::Deserializer::new(&cfg);
+        let cfg: _Config = serde_ignored::deserialize(de, |path| {
+            unused.insert(path.to_string());
+        })?;
+
+        // File path -> unused field paths
+        static CACHE: LazyLock<Mutex<HashMap<PathBuf, BTreeSet<String>>>> =
+            LazyLock::new(Default::default);
+        let mut cache = CACHE
+            .lock()
+            .map_err(|e| anyhow!("Failed to acquire the cache lock ({path:?}): {e}"))?;
+        match cache.get(path) {
+            Some(cached_unused) if *cached_unused == unused => return Self::try_from(cfg),
+            _ => cache.insert(path.to_path_buf(), unused.clone()),
+        };
+
+        if let Some(paths) = unused.into_iter().reduce(|mut acc, path| {
+            if !acc.is_empty() {
+                acc.push_str(", ");
+            }
+
+            acc.push('`');
+            acc.push_str(&path);
+            acc.push('`');
+            acc
+        }) {
+            eprintln!("Warning: Unused Anchor.toml field(s): {paths}");
+        }
+
+        Self::try_from(cfg)
     }
 
     pub fn wallet_kp(&self) -> Result<Keypair> {
-        get_keypair(&self.provider.wallet.to_string())
+        get_keypair(Path::new(&self.provider.wallet.0))
     }
 
     pub fn run_hooks(&self, hook_type: HookType) -> Result<()> {
@@ -622,13 +793,16 @@ struct _Config {
     toolchain: Option<ToolchainConfig>,
     features: Option<FeaturesConfig>,
     programs: Option<BTreeMap<String, BTreeMap<String, serde_json::Value>>>,
-    registry: Option<RegistryConfig>,
     provider: Provider,
     workspace: Option<WorkspaceConfig>,
     scripts: Option<ScriptsConfig>,
     hooks: Option<HooksConfig>,
     test: Option<_TestValidator>,
     surfpool: Option<_SurfpoolConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skip_local_validator: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clients: Option<ClientsConfig>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -716,7 +890,6 @@ impl fmt::Display for Config {
         let cfg = _Config {
             toolchain: Some(self.toolchain.clone()),
             features: Some(self.features.clone()),
-            registry: Some(self.registry.clone()),
             provider: Provider {
                 cluster: self.provider.cluster.clone(),
                 wallet: self.provider.wallet.stringify_with_tilde(),
@@ -731,6 +904,16 @@ impl fmt::Display for Config {
             workspace: (!self.workspace.members.is_empty() || !self.workspace.exclude.is_empty())
                 .then(|| self.workspace.clone()),
             surfpool: self.surfpool_config.clone().map(Into::into),
+            skip_local_validator: self.skip_local_validator,
+            clients: {
+                let clients = &self.clients;
+                let empty = !clients.auto
+                    && clients.js.is_none()
+                    && clients.js_umi.is_none()
+                    && clients.rust.is_none()
+                    && clients.go.is_none();
+                (!empty).then(|| clients.clone())
+            },
         };
 
         let cfg = toml::to_string(&cfg).expect("Must be well formed");
@@ -738,16 +921,13 @@ impl fmt::Display for Config {
     }
 }
 
-impl FromStr for Config {
-    type Err = Error;
+impl TryFrom<_Config> for Config {
+    type Error = Error;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let cfg: _Config =
-            toml::from_str(s).map_err(|e| anyhow!("Unable to deserialize config: {e}"))?;
+    fn try_from(cfg: _Config) -> std::result::Result<Self, Self::Error> {
         Ok(Config {
             toolchain: cfg.toolchain.unwrap_or_default(),
             features: cfg.features.unwrap_or_default(),
-            registry: cfg.registry.unwrap_or_default(),
             provider: ProviderConfig {
                 cluster: cfg.provider.cluster,
                 wallet: shellexpand::tilde(&cfg.provider.wallet).parse()?,
@@ -760,7 +940,19 @@ impl FromStr for Config {
             programs: cfg.programs.map_or(Ok(BTreeMap::new()), deser_programs)?,
             workspace: cfg.workspace.unwrap_or_default(),
             surfpool_config: cfg.surfpool.map(Into::into),
+            skip_local_validator: cfg.skip_local_validator,
+            clients: cfg.clients.unwrap_or_default(),
         })
+    }
+}
+
+impl FromStr for Config {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        toml::from_str::<_Config>(s)
+            .map_err(|e| anyhow!("Unable to deserialize config: {e}"))
+            .map(TryFrom::try_from)?
     }
 }
 
@@ -839,14 +1031,14 @@ fn deser_programs(
 pub struct TestValidator {
     pub genesis: Option<Vec<GenesisEntry>>,
     pub validator: Option<Validator>,
-    pub startup_wait: i32,
+    pub startup_wait: u64,
     pub shutdown_wait: i32,
     pub upgradeable: bool,
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct SurfpoolConfig {
-    pub startup_wait: i32,
+    pub startup_wait: u64,
     pub shutdown_wait: i32,
     pub rpc_port: u16,
     pub ws_port: Option<u16>,
@@ -868,7 +1060,7 @@ pub struct _TestValidator {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub validator: Option<_Validator>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub startup_wait: Option<i32>,
+    pub startup_wait: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shutdown_wait: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -878,7 +1070,7 @@ pub struct _TestValidator {
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct _SurfpoolConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub startup_wait: Option<i32>,
+    pub startup_wait: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shutdown_wait: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -944,7 +1136,7 @@ impl From<SurfpoolConfig> for _SurfpoolConfig {
         }
     }
 }
-pub const STARTUP_WAIT: i32 = 5000;
+pub const STARTUP_WAIT: u64 = 30000;
 pub const SHUTDOWN_WAIT: i32 = 2000;
 
 impl From<_TestValidator> for TestValidator {
@@ -1040,12 +1232,15 @@ impl _TestToml {
                 }
             }
             if let Some(validator) = &mut test.validator {
-                if let Some(ledger_dir) = &mut validator.ledger {
-                    *ledger_dir = canonicalize_filepath_from_origin(&ledger_dir, &path)?;
-                }
                 if let Some(accounts) = &mut validator.account {
                     for entry in accounts {
                         entry.filename = canonicalize_filepath_from_origin(&entry.filename, &path)?;
+                    }
+                }
+                if let Some(account_dirs) = &mut validator.account_dir {
+                    for entry in account_dirs {
+                        entry.directory =
+                            canonicalize_filepath_from_origin(&entry.directory, &path)?;
                     }
                 }
             }
@@ -1067,9 +1262,10 @@ fn canonicalize_filepath_from_origin(
     let result = fs::canonicalize(&file_path)
         .with_context(|| {
             format!(
-                "Error reading (possibly relative) path: {}. If relative, this is the path that was used as the current path: {}",
-                &file_path.as_ref().display(),
-                &origin.as_ref().display()
+                "Error reading (possibly relative) path: {}. If relative, this is the path that \
+                 was used as the current path: {}",
+                file_path.as_ref().display(),
+                origin.as_ref().display()
             )
         })?
         .display()
@@ -1199,6 +1395,45 @@ pub struct AccountDirEntry {
     pub directory: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FundedAccount {
+    // Base58 pubkey string of the account to fund, or "new" to generate a random keypair
+    pub address: String,
+    // Amount of lamports to fund the account with (default: 1 SOL = 1_000_000_000 lamports)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lamports: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenMint {
+    // Base58 pubkey string of the mint account, or "new" to generate a random keypair
+    pub address: String,
+    // Number of base 10 digits to the right of the decimal place (required)
+    pub decimals: u8,
+    // Initial supply of tokens (default: 0)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supply: Option<u64>,
+    // Optional mint authority (default: None = fixed supply)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mint_authority: Option<String>,
+    // Optional freeze authority (default: None = no freeze authority)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub freeze_authority: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenAccount {
+    // Reference to mint (pubkey string or "new" to use the most recently created mint)
+    pub mint: String,
+    // Owner of the token account ("new" to generate random keypair, or specific pubkey)
+    pub owner: String,
+    // Amount of tokens to fund the account with
+    pub amount: u64,
+    // Optional: specific token account address (default: generate new)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct _Validator {
     // Load an account from the provided JSON file
@@ -1207,7 +1442,16 @@ pub struct _Validator {
     // Load all the accounts from the JSON files found in the specified DIRECTORY
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_dir: Option<Vec<AccountDirEntry>>,
-    // IP address to bind the validator ports. [default: 0.0.0.0]
+    // Generate and fund accounts with lamports
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fund_accounts: Option<Vec<FundedAccount>>,
+    // Create SPL token mints
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mints: Option<Vec<TokenMint>>,
+    // Create and fund SPL token accounts
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_accounts: Option<Vec<TokenAccount>>,
+    // IP address to bind the validator ports. [default: 127.0.0.1]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bind_address: Option<String>,
     // Copy an account from the cluster referenced by the url argument.
@@ -1255,6 +1499,9 @@ pub struct _Validator {
     // Deactivate one or more features.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deactivate_feature: Option<Vec<String>>,
+    // Extra arguments to pass through to solana-test-validator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_args: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -1263,6 +1510,12 @@ pub struct Validator {
     pub account: Option<Vec<AccountEntry>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_dir: Option<Vec<AccountDirEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fund_accounts: Option<Vec<FundedAccount>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mints: Option<Vec<TokenMint>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_accounts: Option<Vec<TokenAccount>>,
     pub bind_address: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clone: Option<Vec<CloneEntry>>,
@@ -1292,6 +1545,8 @@ pub struct Validator {
     pub warp_slot: Option<Slot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deactivate_feature: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_args: Option<Vec<String>>,
 }
 
 impl From<_Validator> for Validator {
@@ -1299,6 +1554,9 @@ impl From<_Validator> for Validator {
         Self {
             account: _validator.account,
             account_dir: _validator.account_dir,
+            fund_accounts: _validator.fund_accounts,
+            mints: _validator.mints,
+            token_accounts: _validator.token_accounts,
             bind_address: _validator
                 .bind_address
                 .unwrap_or_else(|| DEFAULT_BIND_ADDRESS.to_string()),
@@ -1319,6 +1577,7 @@ impl From<_Validator> for Validator {
             ticks_per_slot: _validator.ticks_per_slot,
             warp_slot: _validator.warp_slot,
             deactivate_feature: _validator.deactivate_feature,
+            extra_args: _validator.extra_args,
         }
     }
 }
@@ -1328,6 +1587,9 @@ impl From<Validator> for _Validator {
         Self {
             account: validator.account,
             account_dir: validator.account_dir,
+            fund_accounts: validator.fund_accounts,
+            mints: validator.mints,
+            token_accounts: validator.token_accounts,
             bind_address: Some(validator.bind_address),
             clone: validator.clone,
             dynamic_port_range: validator.dynamic_port_range,
@@ -1344,6 +1606,7 @@ impl From<Validator> for _Validator {
             ticks_per_slot: validator.ticks_per_slot,
             warp_slot: validator.warp_slot,
             deactivate_feature: validator.deactivate_feature,
+            extra_args: validator.extra_args,
         }
     }
 }
@@ -1352,7 +1615,18 @@ pub fn get_default_ledger_path() -> PathBuf {
     Path::new(".anchor").join("test-ledger")
 }
 
-const DEFAULT_BIND_ADDRESS: &str = "0.0.0.0";
+const DEFAULT_BIND_ADDRESS: &str = "127.0.0.1";
+
+fn is_generated_address(address: &str) -> bool {
+    address.eq_ignore_ascii_case("new")
+}
+
+fn explicit_token_account_address(address: Option<&str>) -> Option<&str> {
+    match address {
+        Some(address) if !is_generated_address(address) => Some(address),
+        _ => None,
+    }
+}
 
 impl Merge for _Validator {
     fn merge(&mut self, other: Self) {
@@ -1388,6 +1662,69 @@ impl Merge for _Validator {
                                 .iter()
                                 .position(|my_entry| *my_entry.directory == other_entry.directory)
                             {
+                                None => entries.push(other_entry),
+                                Some(i) => entries[i] = other_entry,
+                            };
+                        }
+                        Some(entries)
+                    }
+                },
+            },
+            fund_accounts: match self.fund_accounts.take() {
+                None => other.fund_accounts,
+                Some(mut entries) => match other.fund_accounts {
+                    None => Some(entries),
+                    Some(other_entries) => {
+                        for other_entry in other_entries {
+                            match entries.iter().position(|my_entry| {
+                                !is_generated_address(&my_entry.address)
+                                    && !is_generated_address(&other_entry.address)
+                                    && *my_entry.address == other_entry.address
+                            }) {
+                                None => entries.push(other_entry),
+                                Some(i) => entries[i] = other_entry,
+                            };
+                        }
+                        Some(entries)
+                    }
+                },
+            },
+            mints: match self.mints.take() {
+                None => other.mints,
+                Some(mut entries) => match other.mints {
+                    None => Some(entries),
+                    Some(other_entries) => {
+                        for other_entry in other_entries {
+                            match entries.iter().position(|my_entry| {
+                                !is_generated_address(&my_entry.address)
+                                    && !is_generated_address(&other_entry.address)
+                                    && *my_entry.address == other_entry.address
+                            }) {
+                                None => entries.push(other_entry),
+                                Some(i) => entries[i] = other_entry,
+                            };
+                        }
+                        Some(entries)
+                    }
+                },
+            },
+            token_accounts: match self.token_accounts.take() {
+                None => other.token_accounts,
+                Some(mut entries) => match other.token_accounts {
+                    None => Some(entries),
+                    Some(other_entries) => {
+                        // Generated token accounts do not have a stable merge key.
+                        // Only explicitly addressed accounts override inherited entries.
+                        for other_entry in other_entries {
+                            match entries.iter().position(|my_entry| {
+                                explicit_token_account_address(my_entry.address.as_deref())
+                                    .zip(explicit_token_account_address(
+                                        other_entry.address.as_deref(),
+                                    ))
+                                    .is_some_and(|(my_address, other_address)| {
+                                        my_address == other_address
+                                    })
+                            }) {
                                 None => entries.push(other_entry),
                                 Some(i) => entries[i] = other_entry,
                             };
@@ -1439,6 +1776,15 @@ impl Merge for _Validator {
             deactivate_feature: other
                 .deactivate_feature
                 .or_else(|| self.deactivate_feature.take()),
+            extra_args: match self.extra_args.take() {
+                None => other.extra_args,
+                Some(mut args) => {
+                    if let Some(other_args) = other.extra_args {
+                        args.extend(other_args);
+                    }
+                    Some(args)
+                }
+            },
         };
     }
 }
@@ -1458,12 +1804,12 @@ impl Program {
 
     pub fn keypair(&self) -> Result<Keypair> {
         let file = self.keypair_file()?;
-        get_keypair(file.path().to_str().unwrap())
+        get_keypair(file.path())
     }
 
     // Lazily initializes the keypair file with a new key if it doesn't exist.
     pub fn keypair_file(&self) -> Result<WithPath<File>> {
-        let deploy_dir_path = Path::new("target").join("deploy");
+        let deploy_dir_path = target_dir()?.join("deploy");
         fs::create_dir_all(&deploy_dir_path)
             .with_context(|| format!("Error creating directory with path: {deploy_dir_path:?}"))?;
         let path = std::env::current_dir()
@@ -1479,19 +1825,19 @@ impl Program {
         let program_kp = Keypair::new();
         let mut file = File::create(&path)
             .with_context(|| format!("Error creating file with path: {}", path.display()))?;
-        file.write_all(format!("{:?}", &program_kp.to_bytes()).as_bytes())?;
+        file.write_all(format!("{:?}", program_kp.to_bytes()).as_bytes())?;
         Ok(WithPath::new(file, path))
     }
 
-    pub fn binary_path(&self, verifiable: bool) -> PathBuf {
-        let path = Path::new("target")
+    pub fn binary_path(&self, verifiable: bool) -> Result<PathBuf> {
+        let path = target_dir()?
             .join(if verifiable { "verifiable" } else { "deploy" })
             .join(&self.lib_name)
             .with_extension("so");
 
-        std::env::current_dir()
+        Ok(std::env::current_dir()
             .expect("Must have current dir")
-            .join(path)
+            .join(path))
     }
 }
 
@@ -1581,24 +1927,20 @@ pub struct RunbookExecution {
 #[macro_export]
 macro_rules! home_path {
     ($my_struct:ident, $path:literal) => {
-        #[derive(Clone, Debug)]
-        pub struct $my_struct(String);
+        #[derive(Clone, Debug, AbsolutePath)]
+        pub struct $my_struct(::std::path::PathBuf);
 
         impl Default for $my_struct {
             fn default() -> Self {
-                $my_struct(
-                    home_dir()
-                        .unwrap()
-                        .join($path.replace('/', std::path::MAIN_SEPARATOR_STR))
-                        .display()
-                        .to_string(),
-                )
+                $my_struct(home_dir().unwrap().join($path))
             }
         }
 
         impl $my_struct {
             fn stringify_with_tilde(&self) -> String {
                 self.0
+                    .display()
+                    .to_string()
                     .replacen(home_dir().unwrap().to_str().unwrap(), "~", 1)
             }
         }
@@ -1607,13 +1949,13 @@ macro_rules! home_path {
             type Err = anyhow::Error;
 
             fn from_str(s: &str) -> Result<Self, Self::Err> {
-                Ok(Self(s.to_owned()))
+                Ok(Self(::std::path::PathBuf::from(s)))
             }
         }
 
         impl fmt::Display for $my_struct {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "{}", self.0)
+                write!(f, "{}", self.0.display())
             }
         }
     };
@@ -1669,6 +2011,143 @@ mod tests {
     }
 
     #[test]
+    fn parse_fund_accounts_config() {
+        let config_str = r#"
+        [provider]
+        cluster = "localnet"
+        wallet = "id.json"
+
+        [test.validator]
+        [[test.validator.fund_accounts]]
+        address = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM"
+        lamports = 2000000000
+
+        [[test.validator.fund_accounts]]
+        address = "GjJyeC1rB1hL8ZkLqKqJzJzJzJzJzJzJzJzJzJzJzJzJz"
+        "#;
+
+        let config = Config::from_str(config_str).unwrap();
+        assert!(config.test_validator.is_some());
+        let test_validator = config.test_validator.as_ref().unwrap();
+        assert!(test_validator.validator.is_some());
+        let validator = test_validator.validator.as_ref().unwrap();
+        assert!(validator.fund_accounts.is_some());
+
+        let fund_accounts = validator.fund_accounts.as_ref().unwrap();
+        assert_eq!(fund_accounts.len(), 2);
+        assert_eq!(
+            fund_accounts[0].address,
+            "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM"
+        );
+        assert_eq!(fund_accounts[0].lamports, Some(2000000000));
+        assert_eq!(
+            fund_accounts[1].address,
+            "GjJyeC1rB1hL8ZkLqKqJzJzJzJzJzJzJzJzJzJzJzJzJz"
+        );
+        assert_eq!(fund_accounts[1].lamports, None); // Should default to 1 SOL
+    }
+
+    #[test]
+    fn parse_fund_accounts_without_lamports() {
+        let config_str = r#"
+        [provider]
+        cluster = "localnet"
+        wallet = "id.json"
+
+        [test.validator]
+        [[test.validator.fund_accounts]]
+        address = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM"
+        "#;
+
+        let config = Config::from_str(config_str).unwrap();
+        let fund_accounts = config
+            .test_validator
+            .as_ref()
+            .unwrap()
+            .validator
+            .as_ref()
+            .unwrap()
+            .fund_accounts
+            .as_ref()
+            .unwrap();
+        assert_eq!(fund_accounts.len(), 1);
+        assert_eq!(fund_accounts[0].lamports, None);
+    }
+
+    #[test]
+    fn test_toml_extends_preserves_generated_validator_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let suite_dir = dir.path().join("tests").join("suite");
+        fs::create_dir_all(&suite_dir).unwrap();
+
+        let base_toml = suite_dir.join("Base.toml");
+        fs::write(
+            &base_toml,
+            r#"
+[scripts]
+test = "true"
+
+[[test.validator.fund_accounts]]
+address = "new"
+lamports = 1
+
+[[test.validator.mints]]
+address = "new"
+decimals = 6
+
+[[test.validator.token_accounts]]
+mint = "new"
+owner = "new"
+amount = 1
+"#,
+        )
+        .unwrap();
+
+        let test_toml = suite_dir.join("Test.toml");
+        fs::write(
+            &test_toml,
+            r#"
+extends = ["Base.toml"]
+
+[scripts]
+test = "true"
+
+[[test.validator.fund_accounts]]
+address = "new"
+lamports = 2
+
+[[test.validator.mints]]
+address = "new"
+decimals = 9
+
+[[test.validator.token_accounts]]
+mint = "new"
+owner = "new"
+amount = 2
+"#,
+        )
+        .unwrap();
+
+        let parsed = TestToml::from_path(test_toml).unwrap();
+        let validator = parsed.test.unwrap().validator.unwrap();
+
+        let fund_accounts = validator.fund_accounts.unwrap();
+        assert_eq!(fund_accounts.len(), 2);
+        assert_eq!(fund_accounts[0].lamports, Some(1));
+        assert_eq!(fund_accounts[1].lamports, Some(2));
+
+        let mints = validator.mints.unwrap();
+        assert_eq!(mints.len(), 2);
+        assert_eq!(mints[0].decimals, 6);
+        assert_eq!(mints[1].decimals, 9);
+
+        let token_accounts = validator.token_accounts.unwrap();
+        assert_eq!(token_accounts.len(), 2);
+        assert_eq!(token_accounts[0].amount, 1);
+        assert_eq!(token_accounts[1].amount, 2);
+    }
+
+    #[test]
     fn parse_skip_lint_no_value() {
         let string = BASE_CONFIG.to_owned() + "[features]";
         let config = Config::from_str(&string).unwrap();
@@ -1683,9 +2162,228 @@ mod tests {
     }
 
     #[test]
+    fn parse_clients_section() {
+        let toml = BASE_CONFIG.to_owned()
+            + r#"
+[clients]
+auto = true
+rust = true
+js = false
+js-umi = { enable = true }
+go = { enable = true, path = "go-client" }
+"#;
+        let config = Config::from_str(&toml).unwrap();
+        let clients = &config.clients;
+        assert!(clients.auto);
+        assert!(clients.rust.as_ref().unwrap().is_enabled());
+        assert!(!clients.js.as_ref().unwrap().is_enabled());
+        assert!(clients.js_umi.as_ref().unwrap().is_enabled());
+        let go = clients.go.as_ref().unwrap();
+        assert!(go.is_enabled());
+        assert_eq!(go.path(), Some("go-client"));
+
+        let workspace_dir = Path::new("workspace");
+        let resolved = clients.enabled(workspace_dir);
+        assert_eq!(
+            resolved,
+            vec![
+                ("js-umi", workspace_dir.join("clients/js-umi")),
+                ("rust", workspace_dir.join("clients/rust")),
+                ("go", workspace_dir.join("go-client")),
+            ]
+        );
+    }
+
+    #[test]
+    fn clients_custom_paths_resolve_from_workspace_root() {
+        let workspace_dir = Path::new("workspace-root");
+        let clients = ClientsConfig {
+            rust: Some(ClientLanguageConfig::Detailed {
+                enable: true,
+                path: Some("sdk/rust".to_owned()),
+            }),
+            go: Some(ClientLanguageConfig::Detailed {
+                enable: true,
+                path: Some("/tmp/go-client".to_owned()),
+            }),
+            ..Default::default()
+        };
+
+        let resolved = clients.enabled(workspace_dir);
+        assert_eq!(
+            resolved,
+            vec![
+                ("rust", workspace_dir.join("sdk/rust")),
+                ("go", PathBuf::from("/tmp/go-client")),
+            ]
+        );
+    }
+
+    #[test]
+    fn clients_section_round_trips() {
+        let toml = BASE_CONFIG.to_owned()
+            + r#"
+[clients]
+auto = true
+rust = true
+go = { enable = true, path = "go-client" }
+"#;
+        let config = Config::from_str(&toml).unwrap();
+        let serialized = config.to_string();
+        let reparsed = Config::from_str(&serialized).unwrap();
+        assert!(reparsed.clients.auto);
+        assert!(reparsed.clients.rust.as_ref().unwrap().is_enabled());
+        assert_eq!(
+            reparsed.clients.go.as_ref().and_then(|go| go.path()),
+            Some("go-client"),
+        );
+    }
+
+    #[test]
+    fn clients_section_omitted_when_default() {
+        let config = Config::from_str(BASE_CONFIG).unwrap();
+        assert!(!config.to_string().contains("[clients]"));
+    }
+
+    #[test]
+    fn unknown_clients_fields_are_ignored_for_compatibility() {
+        let toml = BASE_CONFIG.to_owned()
+            + r#"
+[clients]
+python = true
+metadata = { owner = "sdk-team" }
+rust = true
+"#;
+        let config = Config::from_str(&toml).unwrap();
+
+        assert!(config.clients.rust.as_ref().unwrap().is_enabled());
+    }
+
+    #[test]
+    fn skip_local_validator_round_trips() {
+        let toml = "skip_local_validator = true\n".to_owned() + BASE_CONFIG;
+        let config = Config::from_str(&toml).unwrap();
+        assert_eq!(config.skip_local_validator, Some(true));
+        let serialized = config.to_string();
+        assert!(serialized.contains("skip_local_validator = true"));
+    }
+
+    #[test]
+    fn test_validator_extra_args_round_trips() {
+        let toml = BASE_CONFIG.to_owned()
+            + r#"
+[test.validator]
+extra_args = [
+    "--rpc-pubsub-enable-block-subscription",
+    "--geyser-plugin-config",
+    "geyser.json",
+]
+"#;
+        let config = Config::from_str(&toml).unwrap();
+        let extra_args = config
+            .test_validator
+            .as_ref()
+            .and_then(|test| test.validator.as_ref())
+            .and_then(|validator| validator.extra_args.as_ref())
+            .unwrap();
+
+        assert_eq!(
+            extra_args,
+            &vec![
+                "--rpc-pubsub-enable-block-subscription".to_string(),
+                "--geyser-plugin-config".to_string(),
+                "geyser.json".to_string(),
+            ]
+        );
+
+        let serialized = config.to_string();
+        let reparsed = Config::from_str(&serialized).unwrap();
+        let reparsed_extra_args = reparsed
+            .test_validator
+            .as_ref()
+            .and_then(|test| test.validator.as_ref())
+            .and_then(|validator| validator.extra_args.as_ref())
+            .unwrap();
+        assert_eq!(reparsed_extra_args, extra_args);
+    }
+
+    #[test]
     fn parse_skip_lint_false() {
         let string = BASE_CONFIG.to_owned() + "[features]\nskip-lint = false";
         let config = Config::from_str(&string).unwrap();
         assert!(!config.features.skip_lint);
+    }
+
+    #[test]
+    fn test_toml_resolves_account_dir_relative_to_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let suite_dir = dir.path().join("tests").join("suite");
+        let accounts_dir = suite_dir.join("accounts");
+        fs::create_dir_all(&accounts_dir).unwrap();
+
+        let account_file = accounts_dir.join("account.json");
+        fs::write(&account_file, "{}").unwrap();
+
+        let test_toml = suite_dir.join("Test.toml");
+        fs::write(
+            &test_toml,
+            r#"
+[scripts]
+test = "true"
+
+[[test.validator.account]]
+address = "3vMPj13emX9JmifYcWc77ekEzV1F37ga36E1YeSr6Mdj"
+filename = "accounts/account.json"
+
+[[test.validator.account_dir]]
+directory = "accounts"
+"#,
+        )
+        .unwrap();
+
+        let parsed = TestToml::from_path(test_toml).unwrap();
+        let validator = parsed.test.unwrap().validator.unwrap();
+
+        assert_eq!(
+            validator.account.unwrap()[0].filename,
+            account_file.canonicalize().unwrap().display().to_string()
+        );
+        assert_eq!(
+            validator.account_dir.unwrap()[0].directory,
+            accounts_dir.canonicalize().unwrap().display().to_string()
+        );
+    }
+
+    #[test]
+    fn test_toml_keeps_ledger_path_relative() {
+        let dir = tempfile::tempdir().unwrap();
+        let suite_dir = dir.path().join("tests").join("suite");
+        fs::create_dir_all(&suite_dir).unwrap();
+
+        let test_toml = suite_dir.join("Test.toml");
+        fs::write(
+            &test_toml,
+            r#"
+[scripts]
+test = "true"
+
+[test.validator]
+ledger = "ledgers/local"
+"#,
+        )
+        .unwrap();
+
+        let parsed = TestToml::from_path(test_toml).unwrap();
+        let validator = parsed.test.unwrap().validator.unwrap();
+
+        assert_eq!(validator.ledger, "ledgers/local");
+
+        fs::create_dir_all(suite_dir.join("ledgers").join("local")).unwrap();
+
+        let test_toml = suite_dir.join("Test.toml");
+        let parsed = TestToml::from_path(test_toml).unwrap();
+        let validator = parsed.test.unwrap().validator.unwrap();
+
+        assert_eq!(validator.ledger, "ledgers/local");
     }
 }

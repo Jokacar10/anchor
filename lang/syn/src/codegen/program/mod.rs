@@ -1,5 +1,4 @@
-use crate::Program;
-use quote::quote;
+use {crate::Program, quote::quote};
 
 mod accounts;
 pub mod common;
@@ -7,7 +6,7 @@ mod cpi;
 mod dispatch;
 mod entry;
 mod handlers;
-
+mod idl;
 mod instruction;
 
 pub fn generate(program: &Program) -> proc_macro2::TokenStream {

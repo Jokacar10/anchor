@@ -21,31 +21,68 @@ As a general rule of thumb, we will look to these questions to evaluate eligibil
 
 Regardless, if you think you have an issue, we'd like to hear about it.
 
-For bugs that affect production code, we will pay up to $X according to the following guidelines. This is exclusive to any bounties claimed from the protocol. In other words, reports can't double-dip.
+For bugs that affect production code, we will pay up to X SOL tokens according to the following guidelines. This is exclusive to any bounties claimed from the protocol. In other words, reports can't double-dip.
 
 ---
 
 If you do not receive a response in the advisory, send an email to anchor-security@solana.org with the full URL of the advisory you have created. DO NOT include attachments or provide detail sufficient for exploitation regarding the security issue in this email. **Only provide such details in the advisory**.
+
+## Security boundaries
+
+Not every safety check performed by Anchor is a security boundary.
+
+Some checks are defense-in-depth or anti-footgun measures intended to
+prevent accidental misuse, improve developer experience, or catch
+incorrect program behavior early. A failure of such a check does not
+necessarily represent a vulnerability in Anchor.
+
+A security-boundary issue is one where an attacker can bypass a
+fundamental security property that Anchor is responsible for enforcing,
+such as:
+
+- account ownership validation
+- account discriminator validation
+- signer/authentication requirements enforced by Anchor
+- memory-safety guarantees
+- other fundamental invariants enforced by the Anchor framework
+
+By contrast, protections that primarily prevent accidental misuse,
+developer mistakes, or incorrect program construction should generally
+be considered defense-in-depth or anti-footgun measures rather than
+security boundaries. For example, duplicate mutable account checks help
+prevent multiple mutable references to the same account in an
+instruction, but bypassing this check is not by itself a security
+boundary violation.
+
+Compile-time checks that are part of the IDL building process are also
+not security boundaries when they can be bypassed by disabling IDL
+generation with `--no-idl`. These checks can help catch incorrect
+program definitions during development, but they do not enforce a
+security property at runtime.
+
+If you are unsure whether an issue crosses a security boundary, please
+report it through the security reporting process with a proof of concept
+and let the security team determine its classification.
 
 ## Incident Response Process
 
 In case an incident is discovered or reported, the following process will be followed to contain, respond and remediate:
 
 ### 1. Accept the new report
-In response a newly reported security problem, a member of the `solana-foundation/admins` group will accept the report to turn it into a draft advisory. The `solana-foundation/anchor-security-incident-response` group should be added to the draft security advisory, and create a private fork of the repository (grey button towards the bottom of the page) if necessary.
+In response a newly reported security problem, a member of the `otter-sec/admins` group will accept the report to turn it into a draft advisory. The `otter-sec/anchor-security-incident-response` group should be added to the draft security advisory, and create a private fork of the repository (grey button towards the bottom of the page) if necessary.
 
 If the advisory is the result of an audit finding, follow the same process as above but add the auditor's github user(s) and begin the title with "[Audit]".
 
-If the report is out of scope, a member of the `solana-foundation/admins` group will comment as such and then close the report.
+If the report is out of scope, a member of the `otter-sec/admins` group will comment as such and then close the report.
 
 ### 2. Triage
-Within the draft security advisory, discuss and determine the severity of the issue. If necessary, members of the `solana-foundation/anchor-security-incident-response` group may add other github users to the advisory to assist. If it is determined that this is not a critical Anchor issue then the advisory should be closed and if more follow-up is required a normal Anchor public github issue should be created.
+Within the draft security advisory, discuss and determine the severity of the issue. If necessary, members of the `otter-sec/anchor-security-incident-response` group may add other github users to the advisory to assist. If it is determined that this is not a critical Anchor issue then the advisory should be closed and if more follow-up is required a normal Anchor public github issue should be created.
 
 ### 3. Prepare Fixes
 For the affected branches, typically all three (edge, beta and stable), prepare a fix for the issue and push them to the corresponding branch in the private repository associated with the draft security advisory. There is no CI available in the private repository so you must build from source and manually verify fixes. Code review from the reporter is ideal, as well as from multiple members of the core development team.
 
 ### 4. Notify Security Group
-Once an ETA is available for the fix, a member of the `solana-foundation/anchor-security-incident-response` group should notify major affected parties. The teams are all over the world and it's critical to provide actionable information at the right time. Don't be the person that wakes everybody up at 2am when a fix won't be available for hours.
+Once an ETA is available for the fix, a member of the `otter-sec/anchor-security-incident-response` group should notify major affected parties. The teams are all over the world and it's critical to provide actionable information at the right time. Don't be the person that wakes everybody up at 2am when a fix won't be available for hours.
 
 ### 5. Ship the patch
 Once the fix is accepted it may be distributed directly to developers as a patch, depending on the vulnerability.
@@ -71,17 +108,17 @@ At its sole discretion, the Solana Foundation may offer a bounty for valid repor
 _Note: Payments will continue to be paid out in 12-month locked SOL._
 
 #### Critical:
-_Max: $100k in SOL tokens. Min: $10k in SOL tokens_
+_Max: 1176 SOL tokens. Min: 118 SOL tokens_
 
 * Bypassing fundamental Anchor checks, such as account ownership, discriminator, memory safety, etc.
 
 #### Medium:
-_Max: $25k in SOL tokens. Min: $5k in SOL tokens_
+_Max: 294 SOL tokens. Min: 59 SOL tokens_
 
 * Denial of service attacks
 
 #### Low:
-_Max: $5k in SOL tokens. Min: $100 in SOL tokens_
+_Max: 59 SOL tokens. Min: 1 SOL tokens_
 
 * All remaining issues
 * Attacks to devex infrastructure

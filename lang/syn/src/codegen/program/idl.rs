@@ -1,6 +1,6 @@
-use quote::quote;
-
+/// Legacy IDL instruction codegen.
 pub fn idl_accounts_and_functions() -> proc_macro2::TokenStream {
+    use quote::quote;
     quote! {
         use anchor_lang::idl::ERASED_AUTHORITY;
 
@@ -38,20 +38,20 @@ pub fn idl_accounts_and_functions() -> proc_macro2::TokenStream {
         pub struct IdlCreateAccounts<'info> {
             // Payer of the transaction.
             #[account(signer)]
-            pub from: AccountInfo<'info>,
+            pub from: UncheckedAccount<'info>,
             // The deterministically defined "state" account being created via
             // `create_account_with_seed`.
             #[account(mut)]
-            pub to: AccountInfo<'info>,
+            pub to: UncheckedAccount<'info>,
             // The program-derived-address signing off on the account creation.
             // Seeds = &[] + bump seed.
             #[account(seeds = [], bump)]
-            pub base: AccountInfo<'info>,
+            pub base: UncheckedAccount<'info>,
             // The system program.
             pub system_program: Program<'info, System>,
             // The program whose state is being constructed.
             #[account(executable)]
-            pub program: AccountInfo<'info>,
+            pub program: UncheckedAccount<'info>,
         }
 
         // Accounts for Idl instructions.
@@ -76,7 +76,7 @@ pub fn idl_accounts_and_functions() -> proc_macro2::TokenStream {
         // Accounts for creating an idl buffer.
         #[derive(Accounts)]
         pub struct IdlCreateBuffer<'info> {
-            #[account(zero)]
+            #[account(signer, zero)]
             pub buffer: Account<'info, IdlAccount>,
             #[account(constraint = authority.key != &ERASED_AUTHORITY)]
             pub authority: Signer<'info>,
@@ -103,11 +103,11 @@ pub fn idl_accounts_and_functions() -> proc_macro2::TokenStream {
             #[account(constraint = authority.key != &ERASED_AUTHORITY)]
             pub authority: Signer<'info>,
             #[account(mut)]
-            pub sol_destination: AccountInfo<'info>,
+            pub sol_destination: UncheckedAccount<'info>,
         }
 
 
-        use std::cell::{Ref, RefMut};
+        use ::std::cell::{Ref, RefMut};
 
         pub trait IdlTrailingData<'info> {
             fn trailing_data(self) -> Ref<'info, [u8]>;
@@ -147,7 +147,7 @@ pub fn idl_accounts_and_functions() -> proc_macro2::TokenStream {
             let owner = accounts.program.key;
             let to = Pubkey::create_with_seed(&base, seed, owner).unwrap();
             // Space: account discriminator || authority pubkey || vec len || vec data
-            let space = std::cmp::min(
+            let space = ::std::cmp::min(
                 IdlAccount::DISCRIMINATOR.len() + 32 + 4 + data_len as usize,
                 10_000
             );
@@ -166,9 +166,9 @@ pub fn idl_accounts_and_functions() -> proc_macro2::TokenStream {
             anchor_lang::solana_program::program::invoke_signed(
                 &ix,
                 &[
-                    accounts.from.clone(),
-                    accounts.to.clone(),
-                    accounts.base.clone(),
+                    accounts.from.to_account_info(),
+                    accounts.to.to_account_info(),
+                    accounts.base.to_account_info(),
                     accounts.system_program.to_account_info(),
                 ],
                 &[seeds],
@@ -189,7 +189,7 @@ pub fn idl_accounts_and_functions() -> proc_macro2::TokenStream {
             // Store the new account data.
             let mut data = accounts.to.try_borrow_mut_data()?;
             let dst: &mut [u8] = &mut data;
-            let mut cursor = std::io::Cursor::new(dst);
+            let mut cursor = ::std::io::Cursor::new(dst);
             idl_account.try_serialize(&mut cursor)?;
 
             Ok(())
@@ -213,7 +213,7 @@ pub fn idl_accounts_and_functions() -> proc_macro2::TokenStream {
             }
 
             let idl_ref = AsRef::<AccountInfo>::as_ref(&accounts.idl);
-            let new_account_space = idl_ref.data_len().checked_add(std::cmp::min(
+            let new_account_space = idl_ref.data_len().checked_add(::std::cmp::min(
                 data_len
                     .checked_sub(idl_ref.data_len())
                     .expect("data_len should always be >= the current account space"),
@@ -318,7 +318,15 @@ pub fn idl_accounts_and_functions() -> proc_macro2::TokenStream {
             let source = &accounts.buffer.trailing_data()[..buffer_len];
             require_gte!(target.len(), buffer_len);
             target[..buffer_len].copy_from_slice(source);
-            // zero the remainder of target?
+
+            if target.len() > buffer_len {
+                let target = &mut target[buffer_len..];
+                let trailing_len = target.len();
+                // SAFETY: `trailing_len` is guaranteed by the lines above
+                unsafe {
+                    anchor_lang::solana_program::program_memory::sol_memset(target, 0, trailing_len);
+                }
+            }
 
             Ok(())
         }

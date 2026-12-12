@@ -1,10 +1,11 @@
-use heck::SnakeCase;
-use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
-
-use super::{
-    common::{gen_print_section, get_idl_module_path, get_serde_json_module_path},
-    defined::gen_idl_type_def_struct,
+use {
+    super::{
+        common::{gen_print_section, get_idl_module_path, get_serde_json_module_path},
+        defined::gen_idl_type_def_struct,
+    },
+    heck::ToSnakeCase,
+    proc_macro2::TokenStream,
+    quote::{format_ident, quote},
 };
 
 pub fn gen_idl_print_fn_event(event_struct: &syn::ItemStruct) -> TokenStream {
@@ -33,8 +34,8 @@ pub fn gen_idl_print_fn_event(event_struct: &syn::ItemStruct) -> TokenStream {
 
         #[test]
         pub fn #fn_name() {
-            let mut types: std::collections::BTreeMap<String, #idl::IdlTypeDef> =
-                std::collections::BTreeMap::new();
+            let mut types: ::std::collections::BTreeMap<String, #idl::IdlTypeDef> =
+                ::std::collections::BTreeMap::new();
             if let Some(event) = #ident::__anchor_private_gen_idl_event(&mut types) {
                 #print_ts
             }
@@ -72,7 +73,7 @@ fn impl_idl_build_event(event_struct: &syn::ItemStruct) -> TokenStream {
     quote! {
         impl #impl_generics #ident #ty_generics #where_clause {
             pub fn __anchor_private_gen_idl_event(
-                types: &mut std::collections::BTreeMap<String, #idl::IdlTypeDef>,
+                types: &mut ::std::collections::BTreeMap<String, #idl::IdlTypeDef>,
             ) -> Option<#idl::IdlEvent> {
                 #fn_body
             }

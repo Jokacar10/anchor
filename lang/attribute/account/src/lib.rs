@@ -1,13 +1,16 @@
 extern crate proc_macro;
 
-use anchor_syn::{codegen::program::common::gen_discriminator, Overrides};
-use quote::{quote, ToTokens};
-use syn::{
-    parenthesized,
-    parse::{Parse, ParseStream},
-    parse_macro_input,
-    token::{Comma, Paren},
-    Ident, LitStr,
+use {
+    anchor_syn::{codegen::program::common::gen_discriminator, Overrides},
+    quote::{quote, quote_spanned, ToTokens},
+    syn::{
+        parenthesized,
+        parse::{Parse, ParseStream},
+        parse_macro_input,
+        spanned::Spanned,
+        token::Paren,
+        Ident, LitStr, Token,
+    },
 };
 
 mod id;
@@ -53,6 +56,8 @@ mod lazy;
 ///     - `discriminator = MY_DISC`
 ///     - `discriminator = get_disc(...)`
 ///
+/// All-zero or empty discriminators are not supported.
+///
 /// # Zero Copy Deserialization
 ///
 /// **WARNING**: Zero copy deserialization is an experimental feature. It's
@@ -65,7 +70,7 @@ mod lazy;
 /// To enable zero-copy-deserialization, one can pass in the `zero_copy`
 /// argument to the macro as follows:
 ///
-/// ```ignore
+/// ```rust,ignore
 /// #[account(zero_copy)]
 /// ```
 ///
@@ -108,10 +113,31 @@ pub fn account(
     let account_name_str = account_name.to_string();
     let (impl_gen, type_gen, where_clause) = account_strct.generics.split_for_impl();
 
-    let discriminator = args
-        .overrides
-        .and_then(|ov| ov.discriminator)
-        .unwrap_or_else(|| {
+    let discriminator = match args.overrides.and_then(|ov| ov.discriminator) {
+        Some(discrim) => {
+            quote_spanned! {discrim.span() =>
+                {
+                    let discriminator = #discrim;
+                    if discriminator.is_empty() {
+                        panic!("all-zero or empty discriminators are not supported");
+                    }
+
+                    let mut i = 0;
+                    while i < discriminator.len() {
+                        if discriminator[i] != 0 {
+                            break;
+                        }
+                        i += 1;
+                    }
+
+                    if i == discriminator.len() {
+                        panic!("all-zero or empty discriminators are not supported");
+                    }
+                    discriminator
+                }
+            }
+        }
+        None => {
             // Namespace the discriminator to prevent collisions.
             let namespace = if namespace.is_empty() {
                 "account"
@@ -120,7 +146,9 @@ pub fn account(
             };
 
             gen_discriminator(namespace, account_name)
-        });
+        }
+    };
+
     let disc = if account_strct.generics.lt_token.is_some() {
         quote! { #account_name::#type_gen::DISCRIMINATOR }
     } else {
@@ -133,7 +161,11 @@ pub fn account(
                 #[automatically_derived]
                 impl #impl_gen anchor_lang::Owner for #account_name #type_gen #where_clause {
                     fn owner() -> Pubkey {
-                        crate::ID
+                        // In a doctest the ID will be in the current scope, not the crate root
+                        #[cfg(not(doctest))]
+                        { crate::ID }
+                        #[cfg(doctest)]
+                        { ID }
                     }
                 }
             }
@@ -200,10 +232,7 @@ pub fn account(
 
                     fn try_deserialize_unchecked(buf: &mut &[u8]) -> anchor_lang::Result<Self> {
                         let data: &[u8] = &buf[#disc.len()..];
-                        // Re-interpret raw bytes into the POD data structure.
-                        let account = anchor_lang::__private::bytemuck::from_bytes(data);
-                        // Copy out the bytes into a new, owned data structure.
-                        Ok(*account)
+                        Ok(anchor_lang::__private::bytemuck::pod_read_unaligned(data))
                     }
                 }
 
@@ -227,7 +256,7 @@ pub fn account(
 
                 #[automatically_derived]
                 impl #impl_gen anchor_lang::AccountSerialize for #account_name #type_gen #where_clause {
-                    fn try_serialize<W: std::io::Write>(&self, writer: &mut W) -> anchor_lang::Result<()> {
+                    fn try_serialize<W: ::std::io::Write>(&self, writer: &mut W) -> anchor_lang::Result<()> {
                         if writer.write_all(#disc).is_err() {
                             return Err(anchor_lang::error::ErrorCode::AccountDidNotSerialize.into());
                         }
@@ -285,7 +314,7 @@ struct AccountArgs {
 impl Parse for AccountArgs {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let mut parsed = Self::default();
-        let args = input.parse_terminated::<_, Comma>(AccountArg::parse)?;
+        let args = input.parse_terminated(AccountArg::parse, Token![,])?;
         for arg in args {
             match arg {
                 AccountArg::ZeroCopy { is_unsafe } => {
@@ -320,7 +349,11 @@ impl Parse for AccountArg {
         }
 
         // Zero copy
-        if input.fork().parse::<Ident>()? == "zero_copy" {
+        if input
+            .fork()
+            .parse::<Ident>()
+            .is_ok_and(|ident| ident == "zero_copy")
+        {
             input.parse::<Ident>()?;
             let is_unsafe = if input.peek(Paren) {
                 let content;
@@ -332,16 +365,17 @@ impl Parse for AccountArg {
                         "Expected `unsafe`",
                     ));
                 }
-
                 true
             } else {
                 false
             };
 
             return Ok(Self::ZeroCopy { is_unsafe });
-        };
+        }
 
-        // Overrides
+        // Overrides (handles discriminator = ...)
+        // This will catch invalid arguments like `size = 1234` and provide
+        // an informative error message via Overrides::parse
         input.parse::<Overrides>().map(Self::Overrides)
     }
 }
@@ -354,7 +388,14 @@ pub fn derive_zero_copy_accessor(item: proc_macro::TokenStream) -> proc_macro::T
 
     let fields = match &account_strct.fields {
         syn::Fields::Named(n) => n,
-        _ => panic!("Fields must be named"),
+        _ => {
+            return syn::Error::new_spanned(
+                &account_strct.ident,
+                "#[derive(ZeroCopyAccessor)] requires a struct with named fields",
+            )
+            .into_compile_error()
+            .into()
+        }
     };
     let methods: Vec<proc_macro2::TokenStream> = fields
         .named
@@ -363,22 +404,47 @@ pub fn derive_zero_copy_accessor(item: proc_macro::TokenStream) -> proc_macro::T
             field
                 .attrs
                 .iter()
-                .find(|attr| anchor_syn::parser::tts_to_string(&attr.path) == "accessor")
+                .find(|attr| anchor_syn::parser::tts_to_string(attr.path()) == "accessor")
                 .map(|attr| {
-                    let mut tts = attr.tokens.clone().into_iter();
-                    let g_stream = match tts.next().expect("Must have a token group") {
-                        proc_macro2::TokenTree::Group(g) => g.stream(),
-                        _ => panic!("Invalid syntax"),
+                    let tokens = match &attr.meta {
+                        syn::Meta::List(list) => list.tokens.clone(),
+                        _ => {
+                            return syn::Error::new_spanned(
+                                attr,
+                                "`#[accessor]` requires a type argument, e.g `#[accessor(MyType)]`",
+                            )
+                            .into_compile_error();
+                        }
                     };
-                    let accessor_ty = match g_stream.into_iter().next() {
+                    let accessor_ty = match tokens.into_iter().next() {
                         Some(token) => token,
-                        _ => panic!("Missing accessor type"),
+                        None => {
+                            return syn::Error::new_spanned(
+                                attr,
+                                "`#[accessor]` requires a type inside the parentheses e.g \
+                                 `#[accessor(MyType)]`",
+                            )
+                            .into_compile_error()
+                        }
                     };
 
+                    #[allow(
+                        clippy::unwrap_used,
+                        reason = "accessor fields always have idents (named struct fields)"
+                    )]
                     let field_name = field.ident.as_ref().unwrap();
-
+                    #[allow(
+                        clippy::unwrap_used,
+                        reason = "get_<field_name> formed from a valid Rust identifier is always \
+                                  valid TokenStream"
+                    )]
                     let get_field: proc_macro2::TokenStream =
                         format!("get_{field_name}").parse().unwrap();
+                    #[allow(
+                        clippy::unwrap_used,
+                        reason = "set_<field_name> formed from a valid Rust identifier is always \
+                                  valid TokenStream"
+                    )]
                     let set_field: proc_macro2::TokenStream =
                         format!("set_{field_name}").parse().unwrap();
 
@@ -406,7 +472,7 @@ pub fn derive_zero_copy_accessor(item: proc_macro::TokenStream) -> proc_macro::T
 ///
 /// `#[zero_copy]` is just a convenient alias for
 ///
-/// ```ignore
+/// ```rust,ignore
 /// #[derive(Copy, Clone)]
 /// #[derive(bytemuck::Zeroable)]
 /// #[derive(bytemuck::Pod)]
@@ -432,12 +498,21 @@ pub fn zero_copy(
                     // ```
                     is_unsafe = true;
                 } else {
-                    // TODO: how to return a compile error with a span (can't return prase error because expected type TokenStream)
-                    panic!("expected single ident `unsafe`");
+                    return syn::Error::new(
+                        proc_macro2::Span::from(ident.span()),
+                        "expected `unsafe`, e.g `#[zero_copy(unsafe)]`",
+                    )
+                    .into_compile_error()
+                    .into();
                 }
             }
             _ => {
-                panic!("expected single ident `unsafe`");
+                return syn::Error::new(
+                    proc_macro2::Span::from(arg.span()),
+                    "expected `unsafe`, e.g `#[zero_copy(unsafe)]`",
+                )
+                .into_compile_error()
+                .into();
             }
         }
     }
@@ -449,7 +524,7 @@ pub fn zero_copy(
     let attr = account_strct
         .attrs
         .iter()
-        .find(|attr| anchor_syn::parser::tts_to_string(&attr.path) == "repr");
+        .find(|attr| anchor_syn::parser::tts_to_string(attr.path()) == "repr");
 
     let repr = match attr {
         // Users might want to manually specify repr modifiers e.g. repr(C, packed)
@@ -466,12 +541,17 @@ pub fn zero_copy(
     let mut has_pod_attr = false;
     let mut has_zeroable_attr = false;
     for attr in account_strct.attrs.iter() {
-        let token_string = attr.tokens.to_string();
-        if token_string.contains("bytemuck :: Pod") {
-            has_pod_attr = true;
+        if !attr.path().is_ident("derive") {
+            continue;
         }
-        if token_string.contains("bytemuck :: Zeroable") {
-            has_zeroable_attr = true;
+        if let syn::Meta::List(list) = &attr.meta {
+            let tokens_str = list.tokens.to_string();
+            if tokens_str.contains("bytemuck :: Pod") {
+                has_pod_attr = true;
+            }
+            if tokens_str.contains("bytemuck :: Zeroable") {
+                has_zeroable_attr = true;
+            }
         }
     }
 
@@ -506,11 +586,11 @@ pub fn zero_copy(
         } else {
             quote! {}
         };
-        let zc_struct = syn::parse2(quote! {
+
+        let zc_struct = syn::parse_quote! {
             #derive_unsafe
             #ret
-        })
-        .unwrap();
+        };
         let idl_build_impl = anchor_syn::idl::impl_idl_build_struct(&zc_struct);
         return proc_macro::TokenStream::from(quote! {
             #ret
@@ -535,15 +615,12 @@ pub fn pubkey(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 /// based programs.
 #[proc_macro]
 pub fn declare_id(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    #[cfg(feature = "idl-build")]
-    let address = input.clone().to_string();
-
     let id = parse_macro_input!(input as id::Id);
     let ret = quote! { #id };
 
     #[cfg(feature = "idl-build")]
     {
-        let idl_print = anchor_syn::idl::gen_idl_print_fn_address(address);
+        let idl_print = anchor_syn::idl::gen_idl_print_fn_address();
         return proc_macro::TokenStream::from(quote! {
             #ret
             #idl_print

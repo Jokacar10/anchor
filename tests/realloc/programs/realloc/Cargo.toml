@@ -10,14 +10,10 @@ name = "realloc"
 
 [features]
 no-entrypoint = []
-no-idl = []
 no-log-ix-name = []
 cpi = ["no-entrypoint"]
 default = []
 idl-build = ["anchor-lang/idl-build"]
-
-[profile.release]
-overflow-checks = true
 
 [dependencies]
 anchor-lang = { path = "../../../../lang" }

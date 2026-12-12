@@ -5,7 +5,15 @@ on:
     branches:
       - master
     paths-ignore:
+      # Docs/changelog cannot affect these tests.
       - "docs/**"
+      - "docs-v2/**"
+      - "**/*.md"
+      - "**/*.mdx"
+      - ".cspell-anchor-dictionary.txt"
+
+permissions:
+  contents: read
 
 jobs:
   no-caching-tests:
@@ -13,11 +21,8 @@ jobs:
     uses: ./.github/workflows/reusable-tests.yaml
     with:
       cache: false
-      solana_version: 3.0.0
-      node_version: 20.18.0
+      solana_version: 4.1.2
+      node_version: 22.22.3
       cargo_profile: release
       anchor_binary_name: anchor-binary-no-caching
-      # TODO: currently this value is only used to invalidate the cache and install latest, it is not
-      # actually installing the specified version.
-      # Issue: https://github.com/solana-foundation/anchor/issues/4160
-      surfpool_cli_version: 1.0.0-rc1
+      surfpool_cli_version: 1.5.0

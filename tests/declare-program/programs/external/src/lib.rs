@@ -65,7 +65,7 @@ pub mod external {
         Ok(())
     }
 
-    // Test the issue described in https://github.com/coral-xyz/anchor/issues/3274
+    // Test the issue described in https://github.com/otter-sec/anchor/issues/3274
     pub fn update_non_instruction_composite(
         ctx: Context<UpdateNonInstructionComposite>,
         value: u32,
@@ -74,7 +74,7 @@ pub mod external {
         Ok(())
     }
 
-    // Test the issue described in https://github.com/coral-xyz/anchor/issues/3349
+    // Test the issue described in https://github.com/otter-sec/anchor/issues/3349
     pub fn update_non_instruction_composite2(
         ctx: Context<UpdateNonInstructionComposite2>,
         value: u32,
@@ -83,6 +83,12 @@ pub mod external {
             .non_instruction_update_with_different_ident
             .my_account
             .field = value;
+        Ok(())
+    }
+
+    // Test optional accounts parsing
+    pub fn update_with_optional(ctx: Context<UpdateWithOptional>, value: u32) -> Result<()> {
+        ctx.accounts.my_account.field = value;
         Ok(())
     }
 
@@ -107,24 +113,41 @@ pub mod external {
         Ok(())
     }
 
+    // Compilation test for unsafe zero-copy accounts generated via `declare_program!`
+    pub fn test_compilation_packed_account(
+        _ctx: Context<TestCompilationPackedAccount>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     // Compilation test for an instruction with no accounts
     pub fn test_compilation_no_accounts(_ctx: Context<TestCompilationNoAccounts>) -> Result<()> {
         Ok(())
     }
 
-    // Test optional accounts parsing
-    pub fn update_with_optional(ctx: Context<UpdateWithOptional>, value: u32) -> Result<()> {
-        ctx.accounts.my_account.field = value;
+    // Compilation test for an instruction with a numeric suffix
+    // https://github.com/otter-sec/anchor/issues/4281
+    pub fn test_compilation_initialize_with_token_2022(
+        _ctx: Context<TestCompilation>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    // Compilation test for generic types (both arguments and account fields)
+    pub fn test_compilation_generic_types(
+        _ctx: Context<TestCompilationGeneric>,
+        generic_struct: GenericStruct<u32, 8>,
+    ) -> Result<()> {
         Ok(())
     }
 }
 
 #[error_code]
-pub enum ExternalProgramError {
-    // Should have offset 6000
-    MyNormalError,
-    // Should have offset 6500
-    MyErrorWithSpecialOffset = 500,
+pub enum ExternalError {
+    Default,
+    WithOffset = 500,
+    #[msg("Custom msg")]
+    WithMsg,
 }
 
 #[derive(Accounts)]
@@ -133,7 +156,17 @@ pub struct TestCompilation<'info> {
 }
 
 #[derive(Accounts)]
+pub struct TestCompilationPackedAccount<'info> {
+    pub packed_account: AccountLoader<'info, PackedAccount>,
+}
+
+#[derive(Accounts)]
 pub struct TestCompilationNoAccounts {}
+
+#[derive(Accounts)]
+pub struct TestCompilationGeneric<'info> {
+    pub account_with_generic_field: Account<'info, AccountWithGenericField>,
+}
 
 #[derive(Accounts)]
 pub struct Init<'info> {
@@ -170,7 +203,7 @@ pub struct UpdateNonInstructionComposite<'info> {
 #[derive(Accounts)]
 pub struct UpdateNonInstructionComposite2<'info> {
     // Intenionally using different composite account with the same identifier
-    // https://github.com/solana-foundation/anchor/pull/3350#pullrequestreview-2425405970
+    // https://github.com/otter-sec/anchor/pull/3350#pullrequestreview-2425405970
     pub non_instruction_update: NonInstructionUpdate2<'info>,
     pub non_instruction_update_with_different_ident: NonInstructionUpdate<'info>,
 }
@@ -203,7 +236,25 @@ pub struct MyAccount {
     pub field: u32,
 }
 
+// Regression test for `declare_program!` codegen on `#[account(zero_copy(unsafe))]`
+// https://github.com/otter-sec/anchor/issues/4072
+#[account(zero_copy(unsafe))]
+pub struct PackedAccount {
+    pub a: [u8; 8],
+    pub b: [u16; 8],
+}
+
+#[account]
+pub struct AccountWithGenericField {
+    pub field: GenericStruct<u32, 8>,
+}
+
 #[event]
 pub struct MyEvent {
     pub value: u32,
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+pub struct GenericStruct<T, const N: usize> {
+    pub field: [T; N],
 }

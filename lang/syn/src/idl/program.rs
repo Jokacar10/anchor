@@ -1,21 +1,24 @@
-use anyhow::{anyhow, Result};
-use heck::CamelCase;
-use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
-use syn::spanned::Spanned;
-
-use super::{
-    common::{gen_print_section, get_idl_module_path, get_no_docs, get_program_path},
-    defined::gen_idl_type,
-};
-use crate::{
-    parser::{context::CrateContext, docs},
-    Program,
+use {
+    super::{
+        common::{gen_print_section, get_idl_module_path, get_no_docs, get_program_path},
+        defined::gen_idl_type,
+    },
+    crate::{
+        parser::{context::CrateContext, docs},
+        Program,
+    },
+    heck::ToUpperCamelCase,
+    proc_macro2::TokenStream,
+    quote::{format_ident, quote},
+    syn::{spanned::Spanned, Result},
 };
 
 /// Generate the IDL build print function for the program module.
 pub fn gen_idl_print_fn_program(program: &Program) -> TokenStream {
-    check_safety_comments().unwrap_or_else(|e| panic!("Safety checks failed: {e}"));
+    if let Err(e) = check_safety_comments() {
+        return syn::Error::new(e.span(), format!("Safety checks failed: {e}"))
+            .into_compile_error();
+    }
 
     let idl = get_idl_module_path();
     let no_docs = get_no_docs();
@@ -31,7 +34,7 @@ pub fn gen_idl_print_fn_program(program: &Program) -> TokenStream {
         .iter()
         .map(|ix| {
             let name = ix.ident.to_string();
-            let name_pascal = format_ident!("{}", name.to_camel_case());
+            let name_pascal = format_ident!("{}", name.to_upper_camel_case());
             let ctx_ident = &ix.anchor_ident;
             let cfgs = &ix.cfgs;
 
@@ -63,7 +66,7 @@ pub fn gen_idl_print_fn_program(program: &Program) -> TokenStream {
                         defined,
                     ))
                 })
-                .collect::<syn::Result<Vec<_>>>()?
+                .collect::<Result<Vec<_>>>()?
                 .into_iter()
                 .unzip::<_, Vec<_>, Vec<_>, Vec<_>>();
 
@@ -93,7 +96,7 @@ pub fn gen_idl_print_fn_program(program: &Program) -> TokenStream {
                 defined,
             ))
         })
-        .collect::<syn::Result<Vec<_>>>();
+        .collect::<Result<Vec<_>>>();
     let (instructions, defined) = match result {
         Err(e) => return e.into_compile_error(),
         Ok(v) => v.into_iter().unzip::<_, Vec<_>, Vec<_>, Vec<_>>(),
@@ -103,10 +106,10 @@ pub fn gen_idl_print_fn_program(program: &Program) -> TokenStream {
     let fn_body = gen_print_section(
         "program",
         quote! {
-            let mut accounts: std::collections::BTreeMap<String, #idl::IdlAccount> =
-                std::collections::BTreeMap::new();
-            let mut types: std::collections::BTreeMap<String, #idl::IdlTypeDef> =
-                std::collections::BTreeMap::new();
+            let mut accounts: ::std::collections::BTreeMap<String, #idl::IdlAccount> =
+                ::std::collections::BTreeMap::new();
+            let mut types: ::std::collections::BTreeMap<String, #idl::IdlTypeDef> =
+                ::std::collections::BTreeMap::new();
 
             #(
                 if let Some(ty) = <#defined>::create_type() {
@@ -159,13 +162,12 @@ fn check_safety_comments() -> Result<()> {
         return Ok(());
     }
 
-    let program_path = get_program_path();
-    if program_path.is_err() {
+    let Ok(program_path) = get_program_path() else {
         // Getting the program path can fail in the following scenarios:
         //
         // - Anchor CLI version is incompatible with the current version
         // - The error is coming from Rust Analyzer when the user has `idl-build` feature enabled,
-        // likely due to enabling all features (https://github.com/coral-xyz/anchor/issues/3042)
+        // likely due to enabling all features (https://github.com/otter-sec/anchor/issues/3042)
         //
         // For the first case, we have a warning when the user is using different versions of the
         // lang and CLI crate. For the second case, users would either have to disable the
@@ -175,11 +177,9 @@ fn check_safety_comments() -> Result<()> {
         // Given this feature is not a critical one, and it works by default with `anchor build`,
         // we can fail silently in the case of an error rather than panicking.
         return Ok(());
-    }
+    };
 
-    program_path
-        .map(|path| path.join("src").join("lib.rs"))
-        .map(CrateContext::parse)?
-        .map_err(|e| anyhow!("Failed to parse crate: {e}"))?
+    CrateContext::parse(program_path.join("src").join("lib.rs"))
+        .map_err(|e| syn::Error::new(e.span(), format!("Failed to parse crate: {e}")))?
         .safety_checks()
 }

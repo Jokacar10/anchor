@@ -19,18 +19,20 @@
 //!
 //! For detailed tutorials and examples on how to use Anchor, see the guided
 //! [tutorials](https://anchor-lang.com) or examples in the GitHub
-//! [repository](https://github.com/coral-xyz/anchor).
+//! [repository](https://github.com/otter-sec/anchor).
 //!
 //! Presented here are the Rust primitives for building on Solana.
 
 extern crate self as anchor_lang;
 
-use crate::solana_program::account_info::AccountInfo;
-use crate::solana_program::instruction::AccountMeta;
-use crate::solana_program::program_error::ProgramError;
-use crate::solana_program::pubkey::Pubkey;
-use bytemuck::{Pod, Zeroable};
-use std::{collections::BTreeSet, fmt::Debug, io::Write};
+use {
+    crate::solana_program::{
+        account_info::AccountInfo, instruction::AccountMeta, program_error::ProgramError,
+        pubkey::Pubkey,
+    },
+    bytemuck::{Pod, Zeroable},
+    std::{collections::BTreeSet, fmt::Debug, io::Write},
+};
 
 mod account_meta;
 pub mod accounts;
@@ -38,42 +40,44 @@ mod bpf_upgradeable_state;
 mod bpf_writer;
 mod common;
 pub mod context;
-pub mod error;
+pub use anchor_lang_error as error;
 #[doc(hidden)]
 pub mod event;
 #[doc(hidden)]
 pub mod idl;
-pub mod signature_verification;
 pub mod system_program;
 mod vec;
 
 #[cfg(feature = "lazy-account")]
 mod lazy;
 
-pub use crate::bpf_upgradeable_state::*;
-pub use anchor_attribute_access_control::access_control;
-pub use anchor_attribute_account::{account, declare_id, pubkey, zero_copy};
-pub use anchor_attribute_constant::constant;
-pub use anchor_attribute_error::*;
-pub use anchor_attribute_event::{emit, event};
-pub use anchor_attribute_program::{declare_program, instruction, program};
-pub use anchor_derive_accounts::Accounts;
-pub use anchor_derive_serde::{AnchorDeserialize, AnchorSerialize};
-pub use anchor_derive_space::InitSpace;
-pub use const_crypto::ed25519::derive_program_address;
-
 /// Borsh is the default serialization format for instructions and accounts.
 pub use borsh::de::BorshDeserialize as AnchorDeserialize;
-pub use borsh::ser::BorshSerialize as AnchorSerialize;
-pub mod solana_program {
-    pub use solana_feature_gate_interface as feature;
+pub use {
+    crate::bpf_upgradeable_state::*,
+    anchor_attribute_access_control::access_control,
+    anchor_attribute_account::{account, declare_id, pubkey, zero_copy},
+    anchor_attribute_constant::constant,
+    anchor_attribute_error::*,
+    anchor_attribute_event::{emit, event},
+    anchor_attribute_program::{declare_program, instruction, program},
+    anchor_derive_accounts::Accounts,
+    anchor_derive_serde::{__erase, AnchorDeserialize, AnchorSerialize},
+    anchor_derive_space::InitSpace,
+    borsh::ser::BorshSerialize as AnchorSerialize,
+    const_crypto::ed25519::derive_program_address,
+};
 
+pub mod solana_program {
     pub use {
-        solana_account_info as account_info, solana_clock as clock, solana_msg::msg,
-        solana_program_entrypoint as entrypoint, solana_program_entrypoint::entrypoint,
+        solana_account_info as account_info, solana_clock as clock,
+        solana_feature_gate_interface as feature,
+        solana_msg::msg,
+        solana_program_entrypoint::{self as entrypoint, entrypoint},
         solana_program_error as program_error, solana_program_memory as program_memory,
         solana_program_option as program_option, solana_program_pack as program_pack,
-        solana_pubkey as pubkey, solana_sdk_ids::system_program,
+        solana_pubkey as pubkey,
+        solana_sdk_ids::system_program,
         solana_system_interface::instruction as system_instruction,
     };
     pub mod instruction {
@@ -97,8 +101,10 @@ pub mod solana_program {
         pub use solana_sysvar::rent::*;
     }
     pub mod program {
-        pub use solana_cpi::*;
-        pub use solana_invoke::{invoke, invoke_signed, invoke_signed_unchecked, invoke_unchecked};
+        pub use {
+            solana_cpi::*,
+            solana_invoke::{invoke, invoke_signed, invoke_signed_unchecked, invoke_unchecked},
+        };
     }
 
     pub mod bpf_loader_upgradeable {
@@ -145,7 +151,6 @@ pub mod solana_program {
 
 #[cfg(feature = "event-cpi")]
 pub use anchor_attribute_event::{emit_cpi, event_cpi};
-
 #[cfg(feature = "idl-build")]
 pub use idl::IdlBuild;
 
@@ -223,7 +228,14 @@ pub trait AccountsExit<'info>: ToAccountMetas + ToAccountInfos<'info> {
     }
 }
 
-/// The close procedure to initiate garabage collection of an account, allowing
+/// Returns the pubkeys of mutable accounts that serialize on exit.
+/// Used by the duplicate mutable account validation to check across
+/// composite (nested) account struct boundaries.
+pub trait DuplicateMutableAccountKeys {
+    fn duplicate_mutable_account_keys(&self) -> Vec<Pubkey>;
+}
+
+/// The close procedure to initiate garbage collection of an account, allowing
 /// one to retrieve the rent exemption.
 pub trait AccountsClose<'info>: ToAccountInfos<'info> {
     fn close(&self, sol_destination: AccountInfo<'info>) -> Result<()>;
@@ -369,7 +381,7 @@ pub trait InstructionData: Discriminator + AnchorSerialize {
 
     /// Clears `data` and writes instruction data to it.
     ///
-    /// We use a `Vec<u8>`` here because of the additional flexibility of re-allocation (only if
+    /// We use a `Vec<u8>` here because of the additional flexibility of re-allocation (only if
     /// necessary), and because the data field in `Instruction` expects a `Vec<u8>`.
     fn write_to(&self, mut data: &mut Vec<u8>) {
         data.clear();
@@ -408,6 +420,63 @@ pub trait Discriminator {
 /// Defines the space of an account for initialization.
 pub trait Space {
     const INIT_SPACE: usize;
+}
+
+// Implement Space for primitive types
+impl Space for bool {
+    const INIT_SPACE: usize = 1;
+}
+
+impl Space for u8 {
+    const INIT_SPACE: usize = 1;
+}
+
+impl Space for u16 {
+    const INIT_SPACE: usize = 2;
+}
+
+impl Space for u32 {
+    const INIT_SPACE: usize = 4;
+}
+
+impl Space for u64 {
+    const INIT_SPACE: usize = 8;
+}
+
+impl Space for u128 {
+    const INIT_SPACE: usize = 16;
+}
+
+impl Space for i8 {
+    const INIT_SPACE: usize = 1;
+}
+
+impl Space for i16 {
+    const INIT_SPACE: usize = 2;
+}
+
+impl Space for i32 {
+    const INIT_SPACE: usize = 4;
+}
+
+impl Space for i64 {
+    const INIT_SPACE: usize = 8;
+}
+
+impl Space for i128 {
+    const INIT_SPACE: usize = 16;
+}
+
+impl Space for f32 {
+    const INIT_SPACE: usize = 4;
+}
+
+impl Space for f64 {
+    const INIT_SPACE: usize = 8;
+}
+
+impl Space for Pubkey {
+    const INIT_SPACE: usize = 32;
 }
 
 /// Bump seed for program derived addresses.
@@ -482,63 +551,69 @@ impl Key for Pubkey {
 /// The prelude contains all commonly used components of the crate.
 /// All programs should include it via `anchor_lang::prelude::*;`.
 pub mod prelude {
-    pub use super::{
-        access_control, account, accounts::account::Account,
-        accounts::account_loader::AccountLoader, accounts::interface::Interface,
-        accounts::interface_account::InterfaceAccount, accounts::migration::Migration,
-        accounts::program::Program, accounts::signer::Signer,
-        accounts::system_account::SystemAccount, accounts::sysvar::Sysvar,
-        accounts::unchecked_account::UncheckedAccount, constant, context::Context,
-        context::CpiContext, declare_id, declare_program, emit, err, error, event, instruction,
-        program, pubkey, require, require_eq, require_gt, require_gte, require_keys_eq,
-        require_keys_neq, require_neq,
-        solana_program::bpf_loader_upgradeable::UpgradeableLoaderState, source,
-        system_program::System, zero_copy, AccountDeserialize, AccountSerialize, Accounts,
-        AccountsClose, AccountsExit, AnchorDeserialize, AnchorSerialize, Discriminator, Id,
-        InitSpace, Key, Lamports, Owner, Owners, ProgramData, Result, Space, ToAccountInfo,
-        ToAccountInfos, ToAccountMetas,
-    };
-    // Re-export the crate as anchor_lang for declare_program! macro
-    pub use crate as anchor_lang;
-    pub use crate::solana_program::account_info::{next_account_info, AccountInfo};
-    pub use crate::solana_program::instruction::AccountMeta;
-    pub use crate::solana_program::program_error::ProgramError;
-    pub use crate::solana_program::pubkey::Pubkey;
-    pub use crate::solana_program::*;
-    pub use anchor_attribute_error::*;
-    pub use borsh;
-    pub use error::*;
-    pub use solana_clock::Clock;
-    pub use solana_instructions_sysvar::Instructions;
-    pub use solana_stake_interface::stake_history::StakeHistory;
-    pub use solana_sysvar::epoch_schedule::EpochSchedule;
-    pub use solana_sysvar::rent::Rent;
-    pub use solana_sysvar::rewards::Rewards;
-    pub use solana_sysvar::slot_hashes::SlotHashes;
-    pub use solana_sysvar::slot_history::SlotHistory;
-    pub use solana_sysvar::Sysvar as SolanaSysvar;
-    pub use thiserror;
-
-    #[cfg(feature = "event-cpi")]
-    pub use super::{emit_cpi, event_cpi};
-
-    #[cfg(feature = "idl-build")]
-    pub use super::idl::IdlBuild;
-
     #[cfg(feature = "lazy-account")]
     pub use super::accounts::lazy_account::LazyAccount;
+    #[cfg(feature = "idl-build")]
+    pub use super::idl::IdlBuild;
+    #[cfg(feature = "event-cpi")]
+    pub use super::{emit_cpi, event_cpi};
+    // Re-export the crate as anchor_lang for declare_program! macro
+    pub use crate as anchor_lang;
+    pub use {
+        super::{
+            access_control, account,
+            accounts::{
+                account::Account, account_loader::AccountLoader, interface::Interface,
+                interface_account::InterfaceAccount, migration::Migration, program::Program,
+                signer::Signer, system_account::SystemAccount, sysvar::Sysvar,
+                unchecked_account::UncheckedAccount,
+            },
+            constant,
+            context::{Context, CpiContext},
+            declare_id, declare_program, emit, err, error, event, instruction, program, pubkey,
+            require, require_eq, require_gt, require_gte, require_keys_eq, require_keys_neq,
+            require_neq,
+            solana_program::bpf_loader_upgradeable::UpgradeableLoaderState,
+            source,
+            system_program::System,
+            zero_copy, AccountDeserialize, AccountSerialize, Accounts, AccountsClose, AccountsExit,
+            AnchorDeserialize, AnchorSerialize, Discriminator, DuplicateMutableAccountKeys, Id,
+            InitSpace, Key, Lamports, Owner, Owners, ProgramData, Result, Space, ToAccountInfo,
+            ToAccountInfos, ToAccountMetas,
+        },
+        crate::solana_program::{
+            account_info::{next_account_info, AccountInfo},
+            instruction::AccountMeta,
+            program_error::ProgramError,
+            pubkey::Pubkey,
+            *,
+        },
+        anchor_attribute_error::*,
+        borsh,
+        error::*,
+        solana_clock::Clock,
+        solana_instructions_sysvar::Instructions,
+        solana_stake_interface::stake_history::StakeHistory,
+        solana_sysvar::{
+            epoch_schedule::EpochSchedule, rent::Rent, rewards::Rewards, slot_hashes::SlotHashes,
+            slot_history::SlotHistory, Sysvar as SolanaSysvar,
+        },
+        thiserror,
+    };
 }
 
 /// Internal module used by macros and unstable apis.
 #[doc(hidden)]
 pub mod __private {
-    pub use anchor_attribute_account::ZeroCopyAccessor;
-    pub use base64;
-    pub use bytemuck;
-
-    pub use crate::{bpf_writer::BpfWriter, common::is_closed};
-
     use crate::solana_program::pubkey::Pubkey;
+    pub use {
+        crate::{
+            bpf_writer::BpfWriter,
+            common::{exit_unowned, is_closed},
+        },
+        anchor_attribute_account::ZeroCopyAccessor,
+        base64, bytemuck,
+    };
 
     // Used to calculate the maximum between two expressions.
     // It is necessary for the calculation of the enum space.
@@ -573,13 +648,49 @@ pub mod __private {
     /// Used to enforce that instruction argument types match the `#[instruction(...)]` attribute types.
     #[doc(hidden)]
     #[diagnostic::on_unimplemented(
-        message = "instruction handler argument type `{Self}` does not match `#[instruction(...)]` attribute type `{T}`",
+        message = "instruction handler argument type `{Self}` does not match \
+                   `#[instruction(...)]` attribute type `{T}`",
         label = "expected `{T}` here based on `#[instruction(...)]` attribute, found `{Self}`",
         note = "ensure `#[instruction(..)]` argument types match those of the instruction handler"
     )]
     pub trait IsSameType<T> {}
 
     impl<T> IsSameType<T> for T {}
+
+    #[doc(hidden)]
+    #[derive(Debug, Clone)]
+    pub struct CpiReturnData {
+        program_id: Pubkey,
+        data: Vec<u8>,
+    }
+
+    impl CpiReturnData {
+        #[doc(hidden)]
+        pub fn new(program_id: Pubkey, data: Vec<u8>) -> Self {
+            CpiReturnData { program_id, data }
+        }
+
+        #[doc(hidden)]
+        pub fn snapshot() -> Option<Self> {
+            let (program_id, data) = crate::solana_program::program::get_return_data()?;
+            Some(Self::new(program_id, data))
+        }
+
+        #[doc(hidden)]
+        pub fn get<T: crate::AnchorDeserialize>(&self, expected_program_id: Pubkey) -> T {
+            if self.program_id != expected_program_id {
+                crate::solana_program::log::sol_log("CPI return data program_id mismatch");
+                panic!();
+            }
+
+            T::try_from_slice(&self.data).unwrap()
+        }
+
+        #[doc(hidden)]
+        pub fn return_data(&self) -> (Pubkey, &[u8]) {
+            (self.program_id, &self.data)
+        }
+    }
 }
 
 /// Ensures a condition is true, otherwise returns with the given error.
@@ -648,7 +759,7 @@ macro_rules! require {
 macro_rules! require_eq {
     ($value1: expr, $value2: expr, $error_code:expr $(,)?) => {
         if $value1 != $value2 {
-            return Err(error!($error_code).with_values(($value1, $value2)));
+            return Err(anchor_lang::error!($error_code).with_values(($value1, $value2)));
         }
     };
     ($value1: expr, $value2: expr $(,)?) => {
@@ -678,7 +789,7 @@ macro_rules! require_eq {
 macro_rules! require_neq {
     ($value1: expr, $value2: expr, $error_code: expr $(,)?) => {
         if $value1 == $value2 {
-            return Err(error!($error_code).with_values(($value1, $value2)));
+            return Err(anchor_lang::error!($error_code).with_values(($value1, $value2)));
         }
     };
     ($value1: expr, $value2: expr $(,)?) => {
@@ -708,7 +819,7 @@ macro_rules! require_neq {
 macro_rules! require_keys_eq {
     ($value1: expr, $value2: expr, $error_code:expr $(,)?) => {
         if $value1 != $value2 {
-            return Err(error!($error_code).with_pubkeys(($value1, $value2)));
+            return Err(anchor_lang::error!($error_code).with_pubkeys(($value1, $value2)));
         }
     };
     ($value1: expr, $value2: expr $(,)?) => {
@@ -738,7 +849,7 @@ macro_rules! require_keys_eq {
 macro_rules! require_keys_neq {
     ($value1: expr, $value2: expr, $error_code: expr $(,)?) => {
         if $value1 == $value2 {
-            return Err(error!($error_code).with_pubkeys(($value1, $value2)));
+            return Err(anchor_lang::error!($error_code).with_pubkeys(($value1, $value2)));
         }
     };
     ($value1: expr, $value2: expr $(,)?) => {
@@ -770,7 +881,7 @@ macro_rules! require_keys_neq {
 macro_rules! require_gt {
     ($value1: expr, $value2: expr, $error_code: expr $(,)?) => {
         if $value1 <= $value2 {
-            return Err(error!($error_code).with_values(($value1, $value2)));
+            return Err(anchor_lang::error!($error_code).with_values(($value1, $value2)));
         }
     };
     ($value1: expr, $value2: expr $(,)?) => {
@@ -798,7 +909,7 @@ macro_rules! require_gt {
 macro_rules! require_gte {
     ($value1: expr, $value2: expr, $error_code: expr $(,)?) => {
         if $value1 < $value2 {
-            return Err(error!($error_code).with_values(($value1, $value2)));
+            return Err(anchor_lang::error!($error_code).with_values(($value1, $value2)));
         }
     };
     ($value1: expr, $value2: expr $(,)?) => {
@@ -824,6 +935,9 @@ macro_rules! require_gte {
 /// pub enum MyError {
 ///     SomeError
 /// }
+///
+/// #[derive(Accounts)]
+/// pub struct Example {}
 /// ```
 #[macro_export]
 macro_rules! err {

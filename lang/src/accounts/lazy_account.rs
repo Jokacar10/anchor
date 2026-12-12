@@ -1,11 +1,12 @@
 //! Like [`Account`](crate::Account), but deserializes on-demand.
 
-use std::{cell::RefCell, collections::BTreeSet, fmt, mem::MaybeUninit, rc::Rc};
-
-use crate::{
-    error::{Error, ErrorCode},
-    AccountInfo, AccountMeta, AccountSerialize, Accounts, AccountsClose, Discriminator, Key, Owner,
-    Pubkey, Result, ToAccountInfo, ToAccountInfos, ToAccountMetas,
+use {
+    crate::{
+        error::{Error, ErrorCode},
+        AccountInfo, AccountMeta, AccountSerialize, Accounts, AccountsClose, Discriminator, Key,
+        Owner, Pubkey, Result, ToAccountInfo, ToAccountInfos, ToAccountMetas,
+    },
+    std::{cell::RefCell, collections::BTreeSet, fmt, mem::MaybeUninit, rc::Rc},
 };
 
 /// Deserialize account data lazily (on-demand).
@@ -53,10 +54,13 @@ use crate::{
 ///   non-inlined, meaning that they're less likely to cause stack violation errors.
 /// - Each individual field can be deserialized with the generated `load_<field>` and
 ///   `load_mut_<field>` methods.
+/// - Changes are serialized on exit if the account is still owned by the
+///   program and has not been closed. If ownership moved during the
+///   instruction, unpersisted changes are an error.
 ///
 /// # Example
 ///
-/// ```
+/// ```ignore
 /// use anchor_lang::prelude::*;
 ///
 /// declare_id!("LazyAccount11111111111111111111111111111111");
@@ -238,7 +242,8 @@ where
 
     /// Unload the deserialized account value by resetting the cache.
     ///
-    /// This is useful when observing side-effects of CPIs.
+    /// This is useful when observing side-effects of CPIs, and will re-check the account
+    /// owner and discriminator.
     ///
     /// # Usage
     ///
@@ -259,6 +264,8 @@ where
     ///
     /// If there is an existing reference (mutable or not) created by any of the `load` methods.
     pub fn unload(&self) -> Result<&Self> {
+        // Re-run load-time checks (owner, discriminator)
+        drop(Self::try_from(self.__info)?);
         // TODO: Should we drop the initialized fields manually?
         *self.__account.borrow_mut() = MaybeUninit::uninit();
         *self.__fields.borrow_mut() = None;
@@ -292,7 +299,7 @@ where
     T: AccountSerialize + Discriminator + Owner + Clone,
 {
     fn close(&self, sol_destination: AccountInfo<'info>) -> Result<()> {
-        crate::common::close(self.to_account_info(), sol_destination)
+        crate::common::close(self.as_ref(), sol_destination.as_ref())
     }
 }
 

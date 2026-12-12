@@ -1,17 +1,20 @@
 //! Account container for migrating from one account type to another.
 
-use crate::bpf_writer::BpfWriter;
-use crate::error::{Error, ErrorCode};
-use crate::solana_program::account_info::AccountInfo;
-use crate::solana_program::instruction::AccountMeta;
-use crate::solana_program::pubkey::Pubkey;
-use crate::solana_program::system_program;
-use crate::{
-    AccountDeserialize, AccountSerialize, Accounts, AccountsExit, Key, Owner, Result,
-    ToAccountInfos, ToAccountMetas,
+use {
+    crate::{
+        bpf_writer::BpfWriter,
+        error::{Error, ErrorCode},
+        solana_program::{
+            account_info::AccountInfo, instruction::AccountMeta, pubkey::Pubkey, system_program,
+        },
+        AccountDeserialize, AccountSerialize, Accounts, AccountsExit, Key, Owner, Result,
+        ToAccountInfos, ToAccountMetas,
+    },
+    std::{
+        collections::BTreeSet,
+        ops::{Deref, DerefMut},
+    },
 };
-use std::collections::BTreeSet;
-use std::ops::{Deref, DerefMut};
 
 /// Internal representation of the migration state.
 #[derive(Debug)]
@@ -22,7 +25,7 @@ pub enum MigrationInner<From, To> {
     To(To),
 }
 
-/// Wrapper around [`AccountInfo`](crate::solana_program::account_info::AccountInfo)
+/// Wrapper around [`AccountInfo`]
 /// that handles account schema migrations from one type to another.
 ///
 /// # Table of Contents
@@ -36,9 +39,11 @@ pub enum MigrationInner<From, To> {
 /// schema (`To`). During deserialization, the account must be in the `From` format -
 /// accounts already in the `To` format will be rejected with an error.
 ///
-/// The migrated data is stored in memory and will be serialized to the account when the
-/// instruction exits. On exit, the account must be in the migrated state or an error will
-/// be returned.
+/// The migrated data is stored in memory and will be serialized to the account
+/// when the instruction exits. On exit, the account must be in the migrated
+/// state or an error will be returned. If ownership moved during the
+/// instruction, the account is not written: exit succeeds only when the
+/// account data already matches the migrated value.
 ///
 /// This type is typically used with the `realloc` constraint to resize the account
 /// during migration.
@@ -81,7 +86,7 @@ pub enum MigrationInner<From, To> {
 /// let migrated = ctx.accounts.my_account.into_inner(AccountV2 {
 ///     data: ctx.accounts.my_account.data,
 ///     new_field: ctx.accounts.my_account.data * 2,
-/// })?;
+/// });
 ///
 /// // Use migrated data (safe to call multiple times!)
 /// msg!("New field: {}", migrated.new_field);
@@ -94,7 +99,7 @@ pub enum MigrationInner<From, To> {
 /// let migrated = ctx.accounts.my_account.into_inner_mut(AccountV2 {
 ///     data: ctx.accounts.my_account.data,
 ///     new_field: 0,
-/// })?;
+/// });
 ///
 /// // Mutate the new data
 /// migrated.new_field = 42;
@@ -115,7 +120,7 @@ pub enum MigrationInner<From, To> {
 ///         let migrated = ctx.accounts.my_account.into_inner(AccountV2 {
 ///             data: ctx.accounts.my_account.data,
 ///             new_field: ctx.accounts.my_account.data * 2,
-///         })?;
+///         });
 ///
 ///         msg!("Migrated! New field: {}", migrated.new_field);
 ///         Ok(())
@@ -233,7 +238,7 @@ where
     ///     let migrated = ctx.accounts.my_account.into_inner(AccountV2 {
     ///         data: ctx.accounts.my_account.data,
     ///         new_field: 42,
-    ///     })?;
+    ///     });
     ///
     ///     // Use migrated...
     ///     msg!("Migrated data: {}", migrated.data);
@@ -269,7 +274,7 @@ where
     ///     let migrated = ctx.accounts.my_account.into_inner_mut(AccountV2 {
     ///         data: ctx.accounts.my_account.data,
     ///         new_field: 0,
-    ///     })?;
+    ///     });
     ///
     ///     // Mutate the migrated value
     ///     migrated.new_field = 42;
@@ -370,7 +375,14 @@ where
                 // Only persist if the owner is the current program
                 let expected_owner = To::owner();
                 if &expected_owner != program_id {
-                    return Ok(());
+                    return Err(Error::from(ErrorCode::InvalidProgramId)
+                        .with_pubkeys((*program_id, expected_owner)));
+                }
+
+                if self.info.owner != program_id {
+                    return crate::common::exit_unowned(self.info, program_id, |writer| {
+                        to.try_serialize(writer)
+                    });
                 }
 
                 // Serialize the migrated data
@@ -470,12 +482,15 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{AnchorDeserialize, AnchorSerialize, Discriminator};
+    use {
+        super::*,
+        crate::{AnchorDeserialize, AnchorSerialize, Discriminator},
+    };
 
     const TEST_DISCRIMINATOR_V1: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
     const TEST_DISCRIMINATOR_V2: [u8; 8] = [8, 7, 6, 5, 4, 3, 2, 1];
     const TEST_OWNER: Pubkey = Pubkey::new_from_array([1u8; 32]);
+    const TEST_OTHER_OWNER: Pubkey = Pubkey::new_from_array([2u8; 32]);
 
     #[derive(Debug, Clone, AnchorSerialize, AnchorDeserialize, PartialEq)]
     struct AccountV1 {
@@ -536,6 +551,26 @@ mod tests {
     }
 
     impl AccountSerialize for AccountV2 {
+        fn try_serialize<W: std::io::Write>(&self, writer: &mut W) -> Result<()> {
+            writer.write_all(&TEST_DISCRIMINATOR_V2)?;
+            AnchorSerialize::serialize(self, writer)?;
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Clone, AnchorSerialize, AnchorDeserialize, PartialEq)]
+    struct AccountV2OtherOwner {
+        pub data: u64,
+        pub new_field: u64,
+    }
+
+    impl Owner for AccountV2OtherOwner {
+        fn owner() -> Pubkey {
+            TEST_OTHER_OWNER
+        }
+    }
+
+    impl AccountSerialize for AccountV2OtherOwner {
         fn try_serialize<W: std::io::Write>(&self, writer: &mut W) -> Result<()> {
             writer.write_all(&TEST_DISCRIMINATOR_V2)?;
             AnchorSerialize::serialize(self, writer)?;
@@ -853,5 +888,40 @@ mod tests {
         let result: Result<Migration<AccountV1, AccountV2>> = Migration::try_from(&info);
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_exit_fails_when_migrated_owner_does_not_match_program_id() {
+        let key = Pubkey::default();
+        let mut lamports = 100;
+        let v1 = AccountV1 { data: 42 };
+        let mut data = vec![0u8; 100];
+        data[..8].copy_from_slice(&TEST_DISCRIMINATOR_V1);
+        v1.serialize(&mut &mut data[8..]).unwrap();
+
+        let info = create_account_info(&key, &TEST_OWNER, &mut lamports, &mut data);
+        let mut migration: Migration<AccountV1, AccountV2OtherOwner> =
+            Migration::try_from(&info).unwrap();
+
+        migration
+            .migrate(AccountV2OtherOwner {
+                data: 42,
+                new_field: 100,
+            })
+            .unwrap();
+
+        let err = migration
+            .exit(&TEST_OWNER)
+            .expect_err("exit must fail when migrated data cannot be persisted");
+        match err {
+            Error::AnchorError(e) => {
+                assert_eq!(e.error_code_number, ErrorCode::InvalidProgramId as u32);
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+
+        let mut persisted_data: &[u8] = &info.try_borrow_data().unwrap();
+        let persisted = AccountV1::try_deserialize(&mut persisted_data).unwrap();
+        assert_eq!(persisted.data, 42);
     }
 }

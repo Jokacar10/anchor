@@ -4,6 +4,7 @@ import * as borsh from "borsh";
 import { Program } from "@anchor-lang/core";
 import { Callee } from "../target/types/callee";
 import { Caller } from "../target/types/caller";
+import { Malicious } from "../target/types/malicious";
 import { ConfirmOptions } from "@solana/web3.js";
 
 const { SystemProgram } = anchor.web3;
@@ -12,8 +13,9 @@ describe("CPI return", () => {
   const provider = anchor.AnchorProvider.env();
   anchor.setProvider(provider);
 
-  const callerProgram = anchor.workspace.Caller as Program<Caller>;
-  const calleeProgram = anchor.workspace.Callee as Program<Callee>;
+  const callerProgram = anchor.workspace.caller as Program<Caller>;
+  const calleeProgram = anchor.workspace.callee as Program<Callee>;
+  const maliciousProgram = anchor.workspace.malicious as Program<Malicious>;
 
   const getReturnLog = (confirmedTransaction) => {
     const prefix = "Program return: ";
@@ -217,7 +219,7 @@ describe("CPI return", () => {
     );
   });
 
-  it("cant call view on mutable instruction", async () => {
+  it("can't call view on mutable instruction", async () => {
     assert.equal(calleeProgram.views.initialize, undefined);
     try {
       await calleeProgram.methods
@@ -232,5 +234,123 @@ describe("CPI return", () => {
     } catch (e) {
       assert(e.message.includes("Method does not support views"));
     }
+  });
+
+  // === VULNERABILITY PoC: Return data spoofing ===
+
+  it("VULNERABILITY: get_unchecked() reads spoofed return data (old behavior)", async () => {
+    // This demonstrates what happened BEFORE the fix.
+    // get_unchecked() preserves the old behavior for backward compatibility,
+    // showing that a malicious program can spoof return data.
+    const tx = await callerProgram.methods
+      .cpiCallReturnU64Spoofed()
+      .accounts({
+        authority: provider.wallet.publicKey,
+        cpiReturn: cpiReturn.publicKey,
+        cpiReturnProgram: calleeProgram.programId,
+        maliciousProgram: maliciousProgram.programId,
+      })
+      .rpc(confirmOptions);
+
+    let t = await provider.connection.getTransaction(tx, {
+      commitment: "confirmed",
+      maxSupportedTransactionVersion: 0,
+    });
+
+    // Find the "Program data:" log emitted by the caller
+    const dataPrefix = "Program data: ";
+    const dataLogs = t.meta.logMessages.filter((log) =>
+      log.startsWith(dataPrefix)
+    );
+    const lastDataLog = dataLogs[dataLogs.length - 1];
+    const b64Data = lastDataLog.slice(dataPrefix.length);
+    const buffer = Buffer.from(b64Data, "base64");
+
+    const reader = new borsh.BinaryReader(buffer);
+    const spoofedValue = reader.readU64().toNumber();
+
+    // Callee returned 10, but malicious program overwrote with 999.
+    // get_unchecked() (old behavior) happily returns the spoofed value.
+    assert.notEqual(
+      spoofedValue,
+      10,
+      "Expected spoofed value, not the real callee value"
+    );
+    assert.equal(
+      spoofedValue,
+      999,
+      "Malicious program successfully spoofed return data"
+    );
+
+    console.log(`\n  VULNERABILITY CONFIRMED (get_unchecked / old behavior):`);
+    console.log(`    Callee returned: 10`);
+    console.log(`    Malicious spoofed: 999`);
+    console.log(`    Caller received: ${spoofedValue} (SPOOFED!)\n`);
+  });
+
+  it("FIX: get() keeps the original return data after a later CPI from a different program", async () => {
+    const tx = await callerProgram.methods
+      .cpiCallReturnU64SpoofedPreserved()
+      .accounts({
+        authority: provider.wallet.publicKey,
+        cpiReturn: cpiReturn.publicKey,
+        cpiReturnProgram: calleeProgram.programId,
+        maliciousProgram: maliciousProgram.programId,
+      })
+      .rpc(confirmOptions);
+
+    const t = await provider.connection.getTransaction(tx, {
+      commitment: "confirmed",
+      maxSupportedTransactionVersion: 0,
+    });
+
+    const dataPrefix = "Program data: ";
+    const dataLogs = t.meta.logMessages.filter((log) =>
+      log.startsWith(dataPrefix)
+    );
+    const lastDataLog = dataLogs[dataLogs.length - 1];
+    const b64Data = lastDataLog.slice(dataPrefix.length);
+    const buffer = Buffer.from(b64Data, "base64");
+
+    const reader = new borsh.BinaryReader(buffer);
+    const value = reader.readU64().toNumber();
+
+    assert.equal(
+      value,
+      10,
+      "Expected get() to return the original callee value, not the later spoofed one"
+    );
+  });
+
+  it("FIX: get() keeps the original return data after a later CPI to the same program", async () => {
+    const tx = await callerProgram.methods
+      .cpiCallReturnU64SameProgramSpoofed()
+      .accounts({
+        cpiReturn: cpiReturn.publicKey,
+        cpiReturnProgram: calleeProgram.programId,
+      })
+      .rpc(confirmOptions);
+
+    const t = await provider.connection.getTransaction(tx, {
+      commitment: "confirmed",
+      maxSupportedTransactionVersion: 0,
+    });
+
+    const dataPrefix = "Program data: ";
+    const dataLogs = t.meta.logMessages.filter((log) =>
+      log.startsWith(dataPrefix)
+    );
+    const lastDataLog = dataLogs[dataLogs.length - 1];
+    const b64Data = lastDataLog.slice(dataPrefix.length);
+    const buffer = Buffer.from(b64Data, "base64");
+
+    const reader = new borsh.BinaryReader(buffer);
+    const value = reader.readU64().toNumber();
+
+    assert.equal(
+      value,
+      10,
+      "Expected get() to return the original callee value, not the later spoofed one"
+    );
   });
 });

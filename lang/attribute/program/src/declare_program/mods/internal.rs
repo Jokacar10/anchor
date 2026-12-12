@@ -1,15 +1,19 @@
-use anchor_lang_idl::types::{Idl, IdlInstructionAccountItem};
-use anchor_syn::{
-    codegen::accounts::{__client_accounts, __cpi_client_accounts},
-    parser::accounts,
-    AccountsStruct,
-};
-use heck::CamelCase;
-use quote::{format_ident, quote};
-
-use super::common::{
-    convert_idl_type_to_syn_type, gen_discriminator, get_all_instruction_accounts,
-    get_canonical_program_id,
+use {
+    super::common::{
+        accounts_use_lifetime, convert_idl_type_def_to_ts, gen_discriminator,
+        get_all_instruction_accounts, get_canonical_program_id,
+    },
+    anchor_lang_idl::types::{
+        Idl, IdlDefinedFields, IdlInstructionAccountItem, IdlTypeDef, IdlTypeDefTy,
+    },
+    anchor_syn::{
+        codegen::accounts::{__client_accounts, __cpi_client_accounts},
+        parser::accounts,
+        AccountsStruct,
+    },
+    heck::ToUpperCamelCase,
+    quote::{format_ident, quote},
+    std::collections::HashSet,
 };
 
 pub fn gen_internal_mod(idl: &Idl) -> proc_macro2::TokenStream {
@@ -29,25 +33,24 @@ pub fn gen_internal_mod(idl: &Idl) -> proc_macro2::TokenStream {
 
 fn gen_internal_args_mod(idl: &Idl) -> proc_macro2::TokenStream {
     let ixs = idl.instructions.iter().map(|ix| {
-        let ix_struct_name = format_ident!("{}", ix.name.to_camel_case());
-
-        let fields = ix.args.iter().map(|arg| {
-            let name = format_ident!("{}", arg.name);
-            let ty = convert_idl_type_to_syn_type(&arg.ty);
-            quote! { pub #name: #ty }
-        });
-
-        let ix_struct = if ix.args.is_empty() {
-            quote! {
-                pub struct #ix_struct_name;
-            }
-        } else {
-            quote! {
-                pub struct #ix_struct_name {
-                    #(#fields),*
-                }
-            }
-        };
+        let ix_struct_name = format_ident!("{}", ix.name.to_upper_camel_case());
+        let ty_def = convert_idl_type_def_to_ts(
+            &IdlTypeDef {
+                name: ix_struct_name.to_string(),
+                docs: vec![String::from("Instruction arguments")],
+                ty: IdlTypeDefTy::Struct {
+                    fields: if ix.args.is_empty() {
+                        None
+                    } else {
+                        Some(IdlDefinedFields::Named(ix.args.to_owned()))
+                    },
+                },
+                generics: Default::default(),
+                repr: Default::default(),
+                serialization: Default::default(),
+            },
+            &idl.types,
+        );
 
         let discriminator = gen_discriminator(&ix.discriminator);
         let impl_discriminator = quote! {
@@ -63,16 +66,14 @@ fn gen_internal_args_mod(idl: &Idl) -> proc_macro2::TokenStream {
         let program_id = get_canonical_program_id();
         let impl_owner = quote! {
             impl anchor_lang::Owner for #ix_struct_name {
-                fn owner() -> Pubkey {
+                fn owner() -> anchor_lang::prelude::Pubkey {
                     #program_id
                 }
             }
         };
 
         quote! {
-            /// Instruction argument
-            #[derive(AnchorSerialize, AnchorDeserialize)]
-            #ix_struct
+            #ty_def
 
             #impl_discriminator
             #impl_ix_data
@@ -95,13 +96,29 @@ fn gen_internal_args_mod(idl: &Idl) -> proc_macro2::TokenStream {
 }
 
 fn gen_internal_accounts(idl: &Idl) -> proc_macro2::TokenStream {
-    let cpi_accounts = gen_internal_accounts_common(idl, __cpi_client_accounts::generate);
+    // Fieldless CPI accounts structs are emitted without `<'info>` so they stay
+    // constructible as `Foo {}` by downstream code. `mods::cpi` matches this when
+    // it generates the `CpiContext` signatures.
+    let fieldless = get_fieldless_accounts(idl);
+    let cpi_accounts = gen_internal_accounts_common(idl, |accs, program_id| {
+        __cpi_client_accounts::generate_with_opts(accs, program_id, &fieldless)
+    });
     let client_accounts = gen_internal_accounts_common(idl, __client_accounts::generate);
 
     quote! {
         #cpi_accounts
         #client_accounts
     }
+}
+
+/// Names of the generated accounts structs that carry no `<'info>`, in the same
+/// `CamelCase` form the structs are emitted under.
+fn get_fieldless_accounts(idl: &Idl) -> HashSet<String> {
+    get_all_instruction_accounts(idl)
+        .iter()
+        .filter(|accs| !accounts_use_lifetime(&accs.accounts))
+        .map(|accs| accs.name.to_upper_camel_case())
+        .collect()
 }
 
 fn gen_internal_accounts_common(
@@ -112,11 +129,14 @@ fn gen_internal_accounts_common(
     let accounts = all_ix_accs
         .iter()
         .map(|accs| {
-            let ident = format_ident!("{}", accs.name.to_camel_case());
-            let generics = if accs.accounts.is_empty() {
-                quote!()
-            } else {
+            let ident = format_ident!("{}", accs.name.to_upper_camel_case());
+            // `<'info>` is only declared when some field actually binds it. A
+            // struct whose every field is a fieldless composite has nothing to
+            // bind it, and an unused lifetime parameter is a hard `E0392`.
+            let generics = if accounts_use_lifetime(&accs.accounts) {
                 quote!(<'info>)
+            } else {
+                quote!()
             };
             let accounts = accs.accounts.iter().map(|acc| match acc {
                 IdlInstructionAccountItem::Single(acc) => {
@@ -147,14 +167,26 @@ fn gen_internal_accounts_common(
                 }
                 IdlInstructionAccountItem::Composite(accs) => {
                     let name = format_ident!("{}", accs.name);
+                    #[allow(
+                        clippy::expect_used,
+                        reason = "accounts are guaranteed to exist by prior deduplication pass"
+                    )]
                     let ty_name = all_ix_accs
                         .iter()
                         .find(|a| a.accounts == accs.accounts)
-                        .map(|a| format_ident!("{}", a.name.to_camel_case()))
+                        .map(|a| format_ident!("{}", a.name.to_upper_camel_case()))
                         .expect("Accounts must exist");
 
+                    // The composite's own shape decides its lifetime, not the
+                    // enclosing struct's: a fieldless composite has no `<'info>`.
+                    let ty_generics = if accounts_use_lifetime(&accs.accounts) {
+                        quote!(<'info>)
+                    } else {
+                        quote!()
+                    };
+
                     quote! {
-                        pub #name: #ty_name #generics
+                        pub #name: #ty_name #ty_generics
                     }
                 }
             });
@@ -167,7 +199,15 @@ fn gen_internal_accounts_common(
             }
         })
         .map(|accs_struct| {
+            #[allow(
+                clippy::expect_used,
+                reason = "quote-generated tokens always produce valid syn::ItemStruct"
+            )]
             let accs_struct = syn::parse2(accs_struct).expect("Failed to parse as syn::ItemStruct");
+            #[allow(
+                clippy::expect_used,
+                reason = "quote-generated struct is always valid accounts syntax"
+            )]
             let accs_struct =
                 accounts::parse(&accs_struct).expect("Failed to parse accounts struct");
             gen_accounts(&accs_struct, get_canonical_program_id())
